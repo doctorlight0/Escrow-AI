@@ -59,6 +59,20 @@ npm run typecheck
 - [docs/API.md](docs/API.md)
 - [docs/SECURITY.md](docs/SECURITY.md)
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
+- [ESCROWAI_SETUP_GUIDE.md](ESCROWAI_SETUP_GUIDE.md) — install/config/run/test/troubleshooting
+- [ESCROWAI_VERIFICATION_REPORT.md](ESCROWAI_VERIFICATION_REPORT.md) — dated, classified verification results (incl. honest blockers)
+- [ESCROWAI_RECOVERY_MASTER_REPORT.md](ESCROWAI_RECOVERY_MASTER_REPORT.md) — recovery audit and plan
+- [docker/README.md](docker/README.md) — Rust sandbox pre-cache and Soroban compilation caveats
+
+### Recovery status (as of 2026-12-27)
+
+- Git: initialized with an initial commit; working tree clean; no secrets committed.
+- PostgreSQL: `escrowai` database provisioned with migrations 001–003; persistence and restart-survival verified. Demo/in-memory mode works independently.
+- AI: `MockDemoProvider` verified; `OpenAICompatibleProvider` verified against a mock HTTP server. Live paid-provider verification is NOT VERIFIED without an API key.
+- Soroban compilation inside the default hardened sandbox is BLOCKED by a toolchain/cache/memory mismatch (Rust 1.83 vs soroban-sdk 22.0.0 `edition2024`; no offline cache; 512m OOM on `stellar-xdr`). A pre-cached Rust 1.88 image is provided in `docker/rust-precache.Dockerfile`. See the verification report for details.
+- TypeScript plugin verification (real `tsc` + `vitest` in the hardened sandbox) passes.
+
+See [ESCROWAI_VERIFICATION_REPORT.md](ESCROWAI_VERIFICATION_REPORT.md) for full results and honest limitations.
 
 ## Security
 

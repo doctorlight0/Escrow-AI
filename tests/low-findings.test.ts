@@ -9,6 +9,10 @@ import {
 import {
   generateStellarPlugin,
 } from '../packages/plugin-generator/src/index.js';
+import { PostgresProjectRepository } from '../apps/api/src/repositories/projectRepository.js';
+import { CreateProjectInputSchema } from '@escrow-ai/project-spec';
+
+const PG_DSN = 'postgresql://acknowlege@/escrowai?host=/var/run/postgresql';
 
 describe('LOW-2: Docker image digest pinning', () => {
   it('recognizes digest-pinned image references', () => {
@@ -209,23 +213,53 @@ describe('LOW-3: Database ownership consolidation', () => {
     expect(content).toContain('Canonical');
   });
 
-  it('repository init runs migration 003 (if PostgreSQL available)', async () => {
-    const { Pool } = require('pg');
-    const pool = new Pool({
-      connectionString: 'postgresql://acknowlege@/escrowai_audit_test?host=/var/run/postgresql',
+  it('PostgresProjectRepository init and CRUD with persistence', async () => {
+    const repo = new PostgresProjectRepository(PG_DSN);
+    await repo.init();
+    expect(repo.mode).toBe('postgres');
+
+    const input = CreateProjectInputSchema.parse({
+      name: 'PG Repo Test',
+      type: 'soroban_contract',
+      description: 'A contract for PostgreSQL repository testing.',
+      mainObjective: 'Persistence round-trip',
+      desiredFunctionality: ['Initialize', 'Release'],
+      targetNetwork: 'testnet',
     });
 
-    try {
-      const { PostgresProjectRepository } = require('../apps/api/src/repositories/projectRepository.js');
-      const repo = new PostgresProjectRepository('postgresql://acknowlege@/escrowai_audit_test?host=/var/run/postgresql');
-      await repo.init();
-      expect(repo.mode).toBe('postgres');
-      await repo.close();
-    } catch (err) {
-      // If PostgreSQL is not available, document the blocker rather than failing.
-      console.warn('PostgreSQL not available for LOW-3 integration test:', (err as Error).message);
-    } finally {
-      await pool.end().catch(() => {});
-    }
+    const created = await repo.create(input, 'pg-owner-low3');
+    expect(created.ownerId).toBe('pg-owner-low3');
+    expect(created.name).toBe('PG Repo Test');
+    expect(created.status).toBe('draft');
+
+    const fetched = await repo.getById(created.id);
+    expect(fetched).toBeDefined();
+    expect(fetched?.name).toBe('PG Repo Test');
+    expect(fetched?.ownerId).toBe('pg-owner-low3');
+
+    const updated = await repo.update(created.id, 'pg-owner-low3', {
+      name: 'PG Repo Test Updated',
+      status: 'spec_ready',
+    });
+    expect(updated?.name).toBe('PG Repo Test Updated');
+    expect(updated?.status).toBe('spec_ready');
+    expect(updated?.ownerId).toBe('pg-owner-low3');
+
+    const list = await repo.listByOwner('pg-owner-low3');
+    expect(list.length).toBeGreaterThanOrEqual(1);
+    expect(list.some((p) => p.id === created.id)).toBe(true);
+
+    // Cross-owner rejection
+    const crossUpdate = await repo.update(created.id, 'pg-other-owner', { name: 'HACKED' });
+    expect(crossUpdate).toBeUndefined();
+    const crossDelete = await repo.delete(created.id, 'pg-other-owner');
+    expect(crossDelete).toBe(false);
+
+    // Only the owner can delete
+    const deleted = await repo.delete(created.id, 'pg-owner-low3');
+    expect(deleted).toBe(true);
+    expect(await repo.getById(created.id)).toBeUndefined();
+
+    await repo.close();
   });
 });

@@ -1,0 +1,671 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import type { NextFunction, Request, Response } from 'express';
+import { z } from 'zod';
+import { createAIEngine } from '@escrow-ai/ai-engine';
+import { generateSorobanContract } from '@escrow-ai/contract-generator';
+import { generateStellarPlugin } from '@escrow-ai/plugin-generator';
+import {
+  CreateProjectInputSchema,
+  ProjectSpecificationSchema,
+  hasUnresolvedBlockingQuestions,
+} from '@escrow-ai/project-spec';
+import { runVerification } from '@escrow-ai/verification';
+import { loadEnv } from '../config/env.js';
+import type { AuthenticatedRequest } from '../middleware/authMiddleware.js';
+import {
+  CSRF_COOKIE_NAME,
+  CSRF_HEADER_NAME,
+  SESSION_COOKIE_NAME,
+  extractSessionToken,
+} from '../middleware/authMiddleware.js';
+import { HttpError } from '../middleware/errorHandler.js';
+import { createProjectRepository } from '../repositories/projectRepository.js';
+import { authService, isSystemSeedOwnerId } from '../services/authService.js';
+
+const env = loadEnv();
+const projectRepo = createProjectRepository(env.databaseUrl);
+const aiEngine = createAIEngine({
+  provider: env.aiProvider,
+  model: env.aiModel,
+  apiKey: env.aiApiKey,
+  timeoutMs: env.aiTimeoutMs,
+  maxTokens: env.aiMaxTokens,
+});
+
+function cookieOptions(maxAgeMs: number): string {
+  const secure = env.nodeEnv === 'production' ? '; Secure' : '';
+  return `Path=/; Max-Age=${maxAgeMs}${secure}; SameSite=Strict`;
+}
+
+function setSessionCookies(
+  res: Response,
+  token: string,
+  csrfToken: string,
+  expiresAt: string
+): void {
+  const maxAgeMs = Math.max(0, new Date(expiresAt).getTime() - Date.now());
+  res.setHeader(
+    'Set-Cookie',
+    [
+      `${SESSION_COOKIE_NAME}=${token}; HttpOnly; ${cookieOptions(maxAgeMs)}`,
+      `${CSRF_COOKIE_NAME}=${csrfToken}; ${cookieOptions(maxAgeMs)}`,
+    ]
+  );
+}
+
+function clearSessionCookies(res: Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    [
+      `${SESSION_COOKIE_NAME}=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict`,
+      `${CSRF_COOKIE_NAME}=; Path=/; Max-Age=0; SameSite=Strict`,
+    ]
+  );
+}
+
+function requireUser(req: AuthenticatedRequest) {
+  if (!req.user) {
+    throw new HttpError(401, 'Authentication required');
+  }
+  return req.user;
+}
+
+/**
+ * Enforces project access rules.
+ *
+ * - Seeded (system) projects (ownerId === SYSTEM_SEED_OWNER_ID) are read-only
+ *   for all authenticated users. No session may mutate them.
+ * - User-owned projects require strict ownership (project.ownerId === ownerId)
+ *   for both read and write access.
+ *
+ * @param writable when true, requires ownership and rejects seeded projects.
+ */
+async function requireProjectAccess(
+  projectId: string | string[],
+  ownerId: string,
+  writable = false
+) {
+  const id = Array.isArray(projectId) ? projectId[0] : projectId;
+  const project = await projectRepo.getById(id);
+  if (!project) {
+    throw new HttpError(404, `Project not found: ${id}`);
+  }
+
+  // Seeded demonstration projects are read-only for everyone.
+  if (isSystemSeedOwnerId(project.ownerId)) {
+    if (writable) {
+      throw new HttpError(403, 'Forbidden: seeded demonstration projects are read-only');
+    }
+    return project;
+  }
+
+  // User projects require ownership.
+  if (project.ownerId !== ownerId) {
+    throw new HttpError(403, 'Forbidden: you do not own this project');
+  }
+  return project;
+}
+
+export function getHealth(_req: Request, res: Response) {
+  res.json({
+    ok: true,
+    service: 'escrow-ai-api',
+    aiProvider: aiEngine.getProviderInfo(),
+    databaseConfigured: Boolean(env.databaseUrl),
+    timestamp: new Date().toISOString(),
+  });
+}
+
+export async function listProjects(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const projects = await projectRepo.listByOwner(user.id);
+    res.json({ ok: true, projects });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getProject(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const project = await requireProjectAccess(req.params.projectId, user.id, false);
+    res.json({ ok: true, project });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function createProject(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const input = CreateProjectInputSchema.parse(req.body);
+    const project = await projectRepo.create(input, user.id);
+    res.status(201).json({ ok: true, project });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function updateProject(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const existing = await requireProjectAccess(req.params.projectId, user.id, true);
+    const patchSchema = z.object({
+      name: z.string().min(2).max(80).optional(),
+      description: z.string().min(5).max(2000).optional(),
+      targetNetwork: z.enum(['testnet', 'futurenet', 'local']).optional(),
+    });
+    const patch = patchSchema.parse(req.body);
+    const updated = await projectRepo.update(existing.id, user.id, patch);
+    res.json({ ok: true, project: updated });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function deleteProject(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const existing = await requireProjectAccess(req.params.projectId, user.id, true);
+    await projectRepo.delete(existing.id, user.id);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function clarifyProject(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const project = await requireProjectAccess(req.params.projectId, user.id, true);
+    const bodySchema = z.object({
+      answers: z.record(z.string()).optional(),
+      message: z.string().optional(),
+    });
+    const body = bodySchema.parse(req.body || {});
+
+    if (body.message) {
+      project.conversations.push({
+        id: randomUUID(),
+        role: 'user',
+        content: body.message,
+        timestamp: new Date().toISOString(),
+        workflow: 'clarify',
+        isDemo: false,
+      });
+    }
+
+    const aiRes = await aiEngine.clarifyRequirements({
+      name: project.name,
+      type: project.type,
+      description: project.description,
+      mainObjective: project.mainObjective,
+      desiredFunctionality: project.desiredFunctionality,
+      technicalRequirements: project.technicalRequirements,
+      constraints: project.constraints,
+      targetNetwork: project.targetNetwork,
+      pattern: project.pattern,
+    });
+
+    const questions = aiRes.data.questions.map((q) => {
+      const ans = body.answers?.[q.id];
+      return ans ? { ...q, answer: ans, resolved: true } : q;
+    });
+
+    project.conversations.push({
+      id: randomUUID(),
+      role: 'assistant',
+      content: `${aiRes.data.reasoning}\n\nIdentified ${questions.length} clarification question(s).`,
+      timestamp: new Date().toISOString(),
+      workflow: 'clarify',
+      isDemo: aiRes.isDemo,
+    });
+
+    if (project.specification) {
+      project.specification.unresolvedQuestions = questions;
+    }
+
+    await projectRepo.update(project.id, user.id, {
+      status: 'clarifying',
+      conversations: project.conversations,
+      specification: project.specification,
+    });
+    await projectRepo.addActivity(project.id, user.id, {
+      stage: 'clarify',
+      message: `Generated ${questions.length} clarification question(s).`,
+      status: 'info',
+    });
+
+    res.json({
+      ok: true,
+      questions,
+      reasoning: aiRes.data.reasoning,
+      isDemo: aiRes.isDemo,
+      project: await projectRepo.getById(project.id),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function generateSpecification(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const project = await requireProjectAccess(req.params.projectId, user.id, true);
+    const bodySchema = z.object({
+      answers: z.record(z.string()).optional(),
+    });
+    const body = bodySchema.parse(req.body || {});
+
+    const aiRes = await aiEngine.generateSpecification(
+      {
+        name: project.name,
+        type: project.type,
+        description: project.description,
+        mainObjective: project.mainObjective,
+        desiredFunctionality: project.desiredFunctionality,
+        technicalRequirements: project.technicalRequirements,
+        constraints: project.constraints,
+        targetNetwork: project.targetNetwork,
+        pattern: project.pattern,
+      },
+      body.answers || {}
+    );
+
+    const spec = aiRes.data;
+    project.conversations.push({
+      id: randomUUID(),
+      role: 'assistant',
+      content: `Generated structured specification for "${spec.projectName}" (pattern: ${spec.pattern}). Review and approve before code generation.`,
+      timestamp: new Date().toISOString(),
+      workflow: 'specification',
+      isDemo: aiRes.isDemo,
+    });
+
+    await projectRepo.update(project.id, user.id, {
+      specification: spec,
+      status: 'spec_ready',
+      conversations: project.conversations,
+    });
+    await projectRepo.addActivity(project.id, user.id, {
+      stage: 'specification',
+      message: 'Structured project specification generated.',
+      status: 'success',
+    });
+
+    res.json({ ok: true, specification: spec, isDemo: aiRes.isDemo, project: await projectRepo.getById(project.id) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function updateSpecification(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const project = await requireProjectAccess(req.params.projectId, user.id, true);
+    const spec = ProjectSpecificationSchema.parse(req.body);
+    if (spec.approved) {
+      spec.approvedAt = spec.approvedAt || new Date().toISOString();
+    }
+    await projectRepo.update(project.id, user.id, {
+      specification: spec,
+      pattern: spec.pattern,
+      targetNetwork: spec.targetNetwork,
+      status: spec.approved ? 'spec_ready' : project.status,
+    });
+    await projectRepo.addActivity(project.id, user.id, {
+      stage: 'specification',
+      message: spec.approved ? 'Specification updated and approved.' : 'Specification updated.',
+      status: 'info',
+    });
+    res.json({ ok: true, specification: spec, project: await projectRepo.getById(project.id) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function generateArchitecture(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const project = await requireProjectAccess(req.params.projectId, user.id, true);
+    if (!project.specification) {
+      throw new HttpError(400, 'Generate a project specification before designing architecture.');
+    }
+
+    const aiRes = await aiEngine.generateArchitecture(project.specification);
+    project.conversations.push({
+      id: randomUUID(),
+      role: 'assistant',
+      content: aiRes.data.summary,
+      timestamp: new Date().toISOString(),
+      workflow: 'architecture',
+      isDemo: aiRes.isDemo,
+    });
+
+    await projectRepo.update(project.id, user.id, {
+      architecture: aiRes.data,
+      status: 'architecture_ready',
+      conversations: project.conversations,
+    });
+    await projectRepo.addActivity(project.id, user.id, {
+      stage: 'architecture',
+      message: `Architecture plan generated with ${aiRes.data.modules.length} module(s).`,
+      status: 'success',
+    });
+
+    res.json({ ok: true, architecture: aiRes.data, isDemo: aiRes.isDemo, project: await projectRepo.getById(project.id) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function generateContract(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const project = await requireProjectAccess(req.params.projectId, user.id, true);
+    if (project.type !== 'soroban_contract') {
+      throw new HttpError(400, 'Contract pipeline cannot run on a stellar_plugin project.');
+    }
+    if (!project.specification) {
+      throw new HttpError(400, 'Project specification is required before code generation.');
+    }
+    if (!project.specification.approved) {
+      throw new HttpError(400, 'Specification must be approved before generating contract code.');
+    }
+    if (hasUnresolvedBlockingQuestions(project.specification)) {
+      throw new HttpError(400, 'Resolve all required clarification questions before generating code.');
+    }
+
+    const job = {
+      id: randomUUID(),
+      projectId: project.id,
+      targetType: 'soroban_contract' as const,
+      status: 'running' as const,
+      stage: 'generating_files' as const,
+      progress: 65,
+      startedAt: new Date().toISOString(),
+    };
+    await projectRepo.update(project.id, user.id, { activeJob: job });
+
+    const result = generateSorobanContract(project.specification, project.architecture);
+
+    const completedJob = {
+      ...job,
+      status: 'completed' as const,
+      stage: 'completed' as const,
+      progress: 100,
+      completedAt: new Date().toISOString(),
+    };
+
+    project.conversations.push({
+      id: randomUUID(),
+      role: 'assistant',
+      content: `Generated Soroban Rust contract (${result.pattern}) across ${result.files.length} files. Run Verification to compile and test.`,
+      timestamp: new Date().toISOString(),
+      workflow: 'generate_contract',
+      isDemo: aiEngine.getProviderInfo().isDemo,
+    });
+
+    await projectRepo.update(project.id, user.id, {
+      files: result.files,
+      pattern: result.pattern,
+      status: 'generated',
+      activeJob: completedJob,
+      conversations: project.conversations,
+    });
+
+    await projectRepo.addActivity(project.id, user.id, {
+      stage: 'generation',
+      message: `Generated ${result.files.length} Soroban contract files (${result.pattern}).`,
+      status: 'success',
+    });
+
+    res.json({ ok: true, result, project: await projectRepo.getById(project.id) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function generatePlugin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const project = await requireProjectAccess(req.params.projectId, user.id, true);
+    if (project.type !== 'stellar_plugin') {
+      throw new HttpError(400, 'Plugin pipeline cannot run on a soroban_contract project.');
+    }
+    if (!project.specification) {
+      throw new HttpError(400, 'Project specification is required before code generation.');
+    }
+    if (!project.specification.approved) {
+      throw new HttpError(400, 'Specification must be approved before generating plugin code.');
+    }
+    if (hasUnresolvedBlockingQuestions(project.specification)) {
+      throw new HttpError(400, 'Resolve all required clarification questions before generating code.');
+    }
+
+    const job = {
+      id: randomUUID(),
+      projectId: project.id,
+      targetType: 'stellar_plugin' as const,
+      status: 'running' as const,
+      stage: 'generating_files' as const,
+      progress: 65,
+      startedAt: new Date().toISOString(),
+    };
+    await projectRepo.update(project.id, user.id, { activeJob: job });
+
+    const result = generateStellarPlugin(project.specification, project.architecture);
+
+    const completedJob = {
+      ...job,
+      status: 'completed' as const,
+      stage: 'completed' as const,
+      progress: 100,
+      completedAt: new Date().toISOString(),
+    };
+
+    project.conversations.push({
+      id: randomUUID(),
+      role: 'assistant',
+      content: `Generated TypeScript Stellar plugin (${result.pattern}) across ${result.files.length} files. Run Verification to type-check and test.`,
+      timestamp: new Date().toISOString(),
+      workflow: 'generate_plugin',
+      isDemo: aiEngine.getProviderInfo().isDemo,
+    });
+
+    await projectRepo.update(project.id, user.id, {
+      files: result.files,
+      pattern: result.pattern,
+      status: 'generated',
+      activeJob: completedJob,
+      conversations: project.conversations,
+    });
+
+    await projectRepo.addActivity(project.id, user.id, {
+      stage: 'generation',
+      message: `Generated ${result.files.length} TypeScript plugin files (${result.pattern}).`,
+      status: 'success',
+    });
+
+    res.json({ ok: true, result, project: await projectRepo.getById(project.id) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getFiles(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const project = await requireProjectAccess(req.params.projectId, user.id, false);
+    res.json({ ok: true, files: project.files });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getVerification(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const project = await requireProjectAccess(req.params.projectId, user.id, false);
+    res.json({
+      ok: true,
+      verification: project.verification,
+      history: project.verificationHistory,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function runProjectVerification(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const user = requireUser(req);
+    const project = await requireProjectAccess(req.params.projectId, user.id, true);
+    if (project.files.length === 0) {
+      throw new HttpError(400, 'No generated files to verify. Generate code first.');
+    }
+
+    const report = await runVerification({
+      projectId: project.id,
+      projectType: project.type,
+      files: project.files,
+      workDirBase: env.verificationWorkdir,
+      timeoutMs: env.verificationTimeoutMs,
+      monorepoRoot: path.resolve(process.cwd(), '../..'),
+    });
+
+    const history = [report, ...project.verificationHistory].slice(0, 10);
+    await projectRepo.update(project.id, user.id, {
+      verification: report,
+      verificationHistory: history,
+      status: report.overallStatus === 'passed' ? 'verified' : project.status,
+    });
+
+    await projectRepo.addActivity(project.id, user.id, {
+      stage: 'verification',
+      message: report.summary,
+      status: report.overallStatus === 'passed' ? 'success' : report.overallStatus === 'failed' ? 'error' : 'warning',
+    });
+
+    res.json({ ok: true, report, project: await projectRepo.getById(project.id) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function explainCode(req: Request, res: Response, next: NextFunction) {
+  try {
+    const schema = z.object({
+      filePath: z.string().min(1),
+      content: z.string().min(1),
+      projectType: z.enum(['soroban_contract', 'stellar_plugin']).default('soroban_contract'),
+    });
+    const body = schema.parse(req.body);
+    const explanation = await aiEngine.explainCode(body.filePath, body.content, body.projectType);
+    res.json({ ok: true, ...explanation });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function reviewCode(req: Request, res: Response, next: NextFunction) {
+  try {
+    const schema = z.object({
+      files: z.array(z.object({ path: z.string(), content: z.string() })).min(1),
+      projectType: z.enum(['soroban_contract', 'stellar_plugin']).default('soroban_contract'),
+    });
+    const body = schema.parse(req.body);
+    const review = await aiEngine.reviewCode(body.files, body.projectType);
+    const security = await aiEngine.analyzeSecurity(body.files, body.projectType);
+    res.json({ ok: true, review: review.data, security: security.data, isDemo: review.isDemo });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function register(req: Request, res: Response, next: NextFunction) {
+  try {
+    const schema = z.object({
+      email: z.string().email(),
+      name: z.string().min(2).max(80),
+      password: z.string().min(8).max(128),
+    });
+    const body = schema.parse(req.body);
+    const session = authService.register(body.email, body.name, body.password);
+    setSessionCookies(res, session.token, session.user.id, session.expiresAt);
+    res.status(201).json({ ok: true, token: session.token, user: session.user, csrfToken: session.user.id });
+  } catch (err) {
+    if (err instanceof Error && err.message === 'Email already registered') {
+      return next(new HttpError(409, err.message));
+    }
+    next(err);
+  }
+}
+
+export function login(req: Request, res: Response, next: NextFunction) {
+  try {
+    const schema = z.object({
+      email: z.string().email(),
+      password: z.string().min(1),
+    });
+    const body = schema.parse(req.body);
+
+    const limiter = (req as Request & { _loginRateLimiter?: import('../middleware/rateLimiter.js').LoginRateLimiter })._loginRateLimiter;
+    const clientIp = (req as Request & { _clientIp?: string })._clientIp;
+
+    const session = authService.login(body.email, body.password);
+
+    // Successful login resets the rate-limit counter for this IP.
+    if (limiter && clientIp) {
+      limiter.reset(clientIp);
+    }
+
+    setSessionCookies(res, session.token, session.user.id, session.expiresAt);
+    res.json({ ok: true, token: session.token, user: session.user, csrfToken: session.user.id });
+  } catch (err) {
+    if (err instanceof Error && err.message === 'Invalid email or password') {
+      // Record the failed attempt and check if rate-limited.
+      const limiter = (req as Request & { _loginRateLimiter?: import('../middleware/rateLimiter.js').LoginRateLimiter })._loginRateLimiter;
+      const clientIp = (req as Request & { _clientIp?: string })._clientIp;
+      if (limiter && clientIp) {
+        const limited = limiter.recordFailure(clientIp);
+        if (limited) {
+          res.set('Retry-After', String(Math.ceil(limited.retryAfterMs / 1000)));
+          return res.status(429).json({
+            ok: false,
+            error: 'Too many login attempts. Please try again later.',
+            retryAfterMs: limited.retryAfterMs,
+          });
+        }
+      }
+      return next(new HttpError(401, err.message));
+    }
+    next(err);
+  }
+}
+
+export function demoLogin(_req: Request, res: Response, next: NextFunction) {
+  try {
+    const session = authService.createDemoSession();
+    setSessionCookies(res, session.token, session.user.id, session.expiresAt);
+    res.json({ ok: true, token: session.token, user: session.user, csrfToken: session.user.id });
+  } catch (err) {
+    next(new HttpError(403, err instanceof Error ? err.message : 'Demo mode disabled'));
+  }
+}
+
+export function logout(req: Request, res: Response) {
+  const token = extractSessionToken(req);
+  if (token) {
+    authService.invalidateSession(token);
+  }
+  clearSessionCookies(res);
+  res.json({ ok: true });
+}
+
+export function getMe(req: AuthenticatedRequest, res: Response) {
+  const user = requireUser(req);
+  return res.json({ ok: true, user });
+}

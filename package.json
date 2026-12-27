@@ -1,0 +1,31 @@
+{
+  "name": "escrow-ai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI-powered developer platform for Stellar: Soroban contract and TypeScript plugin generation with verification.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=18.0.0",
+    "npm": ">=9.0.0"
+  },
+  "scripts": {
+    "dev": "npm run dev --workspaces --if-present",
+    "dev:api": "npm run dev --workspace=@escrow-ai/api",
+    "dev:web": "npm run dev --workspace=@escrow-ai/web",
+    "build": "npm run build --workspace=@escrow-ai/project-spec && npm run build --workspace=@escrow-ai/stellar-core && npm run build --workspace=@escrow-ai/ai-engine && npm run build --workspace=@escrow-ai/contract-generator && npm run build --workspace=@escrow-ai/plugin-generator && npm run build --workspace=@escrow-ai/verification && npm run build --workspace=@escrow-ai/api && npm run build --workspace=@escrow-ai/web",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "lint": "npm run lint --workspaces --if-present",
+    "clean": "npm run clean --workspaces --if-present"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

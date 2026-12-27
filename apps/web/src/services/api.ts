@@ -1,0 +1,173 @@
+import type { AuthUser, ProjectRecord, ProjectSpecification, ProjectType, StellarNetwork } from '../types';
+
+const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
+
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function getCsrfToken(): string | undefined {
+  if (typeof document === 'undefined') return undefined;
+  const match = document.cookie.match(/(?:^|; )escrowai_csrf=([^;]*)/);
+  return match ? match[1] : undefined;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = init?.method?.toUpperCase() ?? 'GET';
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (init?.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (const [key, value] of init.headers) {
+        headers[key] = value;
+      }
+    } else {
+      Object.assign(headers, init.headers);
+    }
+  }
+
+  // Include CSRF token for state-changing requests (double-submit cookie pattern).
+  if (STATE_CHANGING_METHODS.has(method)) {
+    const csrfToken = getCsrfToken();
+    if (csrfToken) {
+      headers['X-CSRF-Token'] = csrfToken;
+    }
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    credentials: 'include',
+    headers,
+  });
+  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  health: () =>
+    request<{
+      ok: boolean;
+      aiProvider: { id: string; name: string; isDemo: boolean };
+      databaseConfigured: boolean;
+    }>('/health'),
+
+  demoLogin: () =>
+    request<{ ok: boolean; token: string; user: AuthUser }>('/auth/demo', { method: 'POST' }),
+
+  getMe: () => request<{ ok: boolean; user: AuthUser }>('/auth/me'),
+
+  login: (email: string, password: string) =>
+    request<{ ok: boolean; token: string; user: AuthUser }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+
+  register: (email: string, name: string, password: string) =>
+    request<{ ok: boolean; token: string; user: AuthUser }>('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ email, name, password }),
+    }),
+
+  logout: () => request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
+
+  listProjects: () => request<{ ok: boolean; projects: ProjectRecord[] }>('/projects'),
+
+  getProject: (projectId: string) =>
+    request<{ ok: boolean; project: ProjectRecord }>(`/projects/${projectId}`),
+
+  createProject: (input: {
+    name: string;
+    type: ProjectType;
+    description: string;
+    mainObjective: string;
+    desiredFunctionality: string[];
+    technicalRequirements: string[];
+    constraints: string[];
+    targetNetwork: StellarNetwork;
+  }) =>
+    request<{ ok: boolean; project: ProjectRecord }>('/projects', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  deleteProject: (projectId: string) =>
+    request<{ ok: boolean }>(`/projects/${projectId}`, { method: 'DELETE' }),
+
+  clarify: (projectId: string, body?: { answers?: Record<string, string>; message?: string }) =>
+    request<{ ok: boolean; questions: unknown[]; reasoning: string; isDemo: boolean; project: ProjectRecord }>(
+      `/projects/${projectId}/clarify`,
+      { method: 'POST', body: JSON.stringify(body || {}) }
+    ),
+
+  generateSpecification: (projectId: string, answers?: Record<string, string>) =>
+    request<{ ok: boolean; specification: ProjectSpecification; isDemo: boolean; project: ProjectRecord }>(
+      `/projects/${projectId}/specification`,
+      { method: 'POST', body: JSON.stringify({ answers: answers || {} }) }
+    ),
+
+  updateSpecification: (projectId: string, spec: ProjectSpecification) =>
+    request<{ ok: boolean; specification: ProjectSpecification; project: ProjectRecord }>(
+      `/projects/${projectId}/specification`,
+      { method: 'PATCH', body: JSON.stringify(spec) }
+    ),
+
+  generateArchitecture: (projectId: string) =>
+    request<{ ok: boolean; project: ProjectRecord }>(`/projects/${projectId}/architecture`, {
+      method: 'POST',
+    }),
+
+  generateContract: (projectId: string) =>
+    request<{ ok: boolean; project: ProjectRecord }>(`/projects/${projectId}/generate/contract`, {
+      method: 'POST',
+    }),
+
+  generatePlugin: (projectId: string) =>
+    request<{ ok: boolean; project: ProjectRecord }>(`/projects/${projectId}/generate/plugin`, {
+      method: 'POST',
+    }),
+
+  runVerification: (projectId: string) =>
+    request<{ ok: boolean; project: ProjectRecord }>(`/projects/${projectId}/verification/run`, {
+      method: 'POST',
+    }),
+
+  explainCode: (filePath: string, content: string, projectType: ProjectType) =>
+    request<{
+      ok: boolean;
+      data: {
+        summary: string;
+        keyComponents: Array<{ name: string; purpose: string }>;
+        stellarNotes: string[];
+      };
+      isDemo: boolean;
+    }>('/ai/explain', {
+      method: 'POST',
+      body: JSON.stringify({ filePath, content, projectType }),
+    }),
+
+  reviewCode: (files: Array<{ path: string; content: string }>, projectType: ProjectType) =>
+    request<{
+      ok: boolean;
+      review: {
+        summary: string;
+        strengths: string[];
+        findings: Array<{ severity: string; title: string; recommendation: string }>;
+      };
+      security: {
+        summary: string;
+        isAudit: false;
+        findings: Array<{ severity: string; category: string; description: string; mitigation: string }>;
+        recommendations: string[];
+      };
+      isDemo: boolean;
+    }>('/ai/review', {
+      method: 'POST',
+      body: JSON.stringify({ files, projectType }),
+    }),
+};

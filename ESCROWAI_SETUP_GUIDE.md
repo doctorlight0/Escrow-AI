@@ -64,7 +64,7 @@ Key variables (see `.env.example` for the full annotated list):
 | `VERIFICATION_TIMEOUT_MS` | `45000` | Per-check sandbox timeout |
 | `VERIFICATION_NODE_IMAGE` / `VERIFICATION_RUST_IMAGE` | digest-pinned | Sandbox images (must be SHA-256 pinned) |
 
-Session cookies are HttpOnly + SameSite=Strict; CSRF (double-submit) is enforced on all state-changing authenticated requests.
+Session cookies are HttpOnly (`SameSite=Strict` locally, `SameSite=None; Secure` when the Vercel frontend calls the Render API cross-site); CSRF (double-submit) is enforced on all state-changing authenticated requests.
 
 ---
 

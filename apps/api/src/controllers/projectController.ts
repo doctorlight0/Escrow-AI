@@ -11,7 +11,7 @@ import {
   hasUnresolvedBlockingQuestions,
 } from '@escrow-ai/project-spec';
 import { runVerification } from '@escrow-ai/verification';
-import { loadEnv } from '../config/env.js';
+import { isProductionRuntime, loadEnv } from '../config/env.js';
 import type { AuthenticatedRequest } from '../middleware/authMiddleware.js';
 import {
   CSRF_COOKIE_NAME,
@@ -36,8 +36,14 @@ const aiEngine = createAIEngine({
 });
 
 function cookieOptions(maxAgeMs: number): string {
-  const secure = env.nodeEnv === 'production' ? '; Secure' : '';
-  return `Path=/; Max-Age=${maxAgeMs}${secure}; SameSite=Strict`;
+  // Local development goes through the same-origin Vite proxy, so Strict works.
+  // Production runs the web app (Vercel) and API (Render) on different sites,
+  // so browsers only store and send these cookies when they are
+  // SameSite=None and Secure. CSRF protection stays enforced.
+  const attributes = `Path=/; Max-Age=${maxAgeMs}`;
+  return isProductionRuntime()
+    ? `${attributes}; Secure; SameSite=None`
+    : `${attributes}; SameSite=Strict`;
 }
 
 function setSessionCookies(
@@ -57,11 +63,13 @@ function setSessionCookies(
 }
 
 function clearSessionCookies(res: Response): void {
+  // Must match the attributes used when the cookies were set, or browsers will
+  // not delete them.
   res.setHeader(
     'Set-Cookie',
     [
-      `${SESSION_COOKIE_NAME}=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict`,
-      `${CSRF_COOKIE_NAME}=; Path=/; Max-Age=0; SameSite=Strict`,
+      `${SESSION_COOKIE_NAME}=; HttpOnly; ${cookieOptions(0)}`,
+      `${CSRF_COOKIE_NAME}=; ${cookieOptions(0)}`,
     ]
   );
 }
@@ -717,5 +725,9 @@ export function logout(req: Request, res: Response) {
 
 export function getMe(req: AuthenticatedRequest, res: Response) {
   const user = requireUser(req);
-  return res.json({ ok: true, user });
+  // Return the session-bound CSRF token so the web client can restore its
+  // in-memory token after a refresh. Cross-site JavaScript cannot read the
+  // host-only escrowai_csrf cookie set by the API domain.
+  const csrfToken = authService.getSessionCsrfToken(req.authToken);
+  return res.json({ ok: true, user, csrfToken });
 }

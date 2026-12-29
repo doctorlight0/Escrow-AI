@@ -109,11 +109,35 @@ function normalizeNetwork(raw: string | undefined): StellarNetworkName {
   }
 }
 
+/**
+ * True when the API runs in a production deployment (Render sets RENDER /
+ * RENDER_EXTERNAL_URL even if NODE_ENV is not set explicitly).
+ */
+export function isProductionRuntime(): boolean {
+  return (
+    (process.env.NODE_ENV || '').trim().toLowerCase() === 'production' ||
+    Boolean(process.env.RENDER) ||
+    Boolean(process.env.RENDER_EXTERNAL_URL)
+  );
+}
+
+function defaultSep10HomeDomain(): string {
+  const renderUrl = (process.env.RENDER_EXTERNAL_URL || '').trim();
+  if (renderUrl) {
+    try {
+      return new URL(renderUrl).host;
+    } catch {
+      // Ignore malformed values and fall back to the local development domain.
+    }
+  }
+  return 'localhost:4000';
+}
+
 export function loadEnv(): AppEnv {
   loadEnvFilesOnce();
   const providerRaw = process.env.AI_PROVIDER === 'openai_compatible' ? 'openai_compatible' : 'demo';
   const stellarNetwork = normalizeNetwork(process.env.STELLAR_NETWORK);
-  const sep10HomeDomain = (process.env.SEP10_HOME_DOMAIN || 'localhost:4000').trim();
+  const sep10HomeDomain = (process.env.SEP10_HOME_DOMAIN || defaultSep10HomeDomain()).trim();
   return {
     nodeEnv: process.env.NODE_ENV || 'development',
     port: Number(process.env.PORT || 4000),

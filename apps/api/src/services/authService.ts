@@ -34,6 +34,7 @@ export function isSystemSeedOwnerId(ownerId: string): boolean {
 
 interface SessionEntry {
   user: SessionUser;
+  csrfToken: string;
   expiresAt: number;
 }
 
@@ -68,11 +69,11 @@ export class AuthService {
     const token = randomBytes(32).toString('hex');
     const csrfToken = randomBytes(24).toString('hex');
     const expiresAtMs = nowMs + this.sessionTtlMs;
-    this.sessions.set(token, { user, expiresAt: expiresAtMs });
+    this.sessions.set(token, { user, csrfToken, expiresAt: expiresAtMs });
     return { token, csrfToken, user, expiresAt: new Date(expiresAtMs).toISOString() };
   }
 
-  getSession(token?: string, nowMs: number = Date.now()): SessionUser | null {
+  private getLiveEntry(token?: string, nowMs: number = Date.now()): SessionEntry | null {
     if (!token) return null;
     const entry = this.sessions.get(token);
     if (!entry) return null;
@@ -80,7 +81,19 @@ export class AuthService {
       this.sessions.delete(token);
       return null;
     }
-    return entry.user;
+    return entry;
+  }
+
+  getSession(token?: string, nowMs: number = Date.now()): SessionUser | null {
+    return this.getLiveEntry(token, nowMs)?.user ?? null;
+  }
+
+  /**
+   * Returns the CSRF token bound to a live session. Used by /auth/me so the
+   * client can restore its in-memory token after a page refresh.
+   */
+  getSessionCsrfToken(token?: string, nowMs: number = Date.now()): string | null {
+    return this.getLiveEntry(token, nowMs)?.csrfToken ?? null;
   }
 
   invalidateSession(token?: string): boolean {

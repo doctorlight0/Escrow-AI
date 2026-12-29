@@ -664,6 +664,26 @@ describe('EscrowAI Express API (SEP-10 Wallet Auth, Ownership & Pipeline)', () =
     expect(auth.csrfToken).not.toBe(auth.account);
   });
 
+  it('uses SameSite=None; Secure cookies for cross-site production deployments', async () => {
+    const previousRender = process.env.RENDER;
+    process.env.RENDER = 'true';
+    try {
+      const auth = await authWithWallet(app, Keypair.random());
+      expect(auth.verifyRes.status).toBe(200);
+      const setCookie = auth.verifyRes.headers['set-cookie'] as string[];
+      const sessionCookie = setCookie.find((c) => c.startsWith('escrowai_session='));
+      const csrfCookie = setCookie.find((c) => c.startsWith('escrowai_csrf='));
+      expect(sessionCookie).toContain('HttpOnly');
+      expect(sessionCookie).toContain('Secure');
+      expect(sessionCookie).toContain('SameSite=None');
+      expect(csrfCookie).toContain('Secure');
+      expect(csrfCookie).toContain('SameSite=None');
+    } finally {
+      if (previousRender === undefined) delete process.env.RENDER;
+      else process.env.RENDER = previousRender;
+    }
+  });
+
   it('requires CSRF token for state-changing cookie-authenticated requests', async () => {
     const auth = await authWithWallet(app, Keypair.random());
     expect(auth.verifyRes.status).toBe(200);
@@ -720,6 +740,118 @@ describe('EscrowAI Express API (SEP-10 Wallet Auth, Ownership & Pipeline)', () =
       .get('/api/auth/me')
       .set('Cookie', cookies.join('; '));
     expect(meAfter.status).toBe(401);
+  });
+
+  it('returns the session CSRF token from /auth/me so refresh can restore it', async () => {
+    const auth = await authWithWallet(app, Keypair.random());
+    expect(auth.verifyRes.status).toBe(200);
+    expect(auth.verifyRes.body.csrfToken).toBeTruthy();
+
+    const me = await request(app)
+      .get('/api/auth/me')
+      .set('Cookie', `escrowai_session=${auth.sessionCookie}`);
+    expect(me.status).toBe(200);
+    expect(me.body.csrfToken).toBe(auth.verifyRes.body.csrfToken);
+
+    const created = await authedRequest(
+      request(app),
+      'post',
+      '/api/projects',
+      auth.sessionCookie,
+      me.body.csrfToken,
+      {
+        name: 'Restored Token Project',
+        type: 'soroban_contract',
+        description: 'Created after restoring CSRF token from /auth/me.',
+        mainObjective: 'Restore test',
+        desiredFunctionality: ['Test'],
+        targetNetwork: 'testnet',
+      }
+    );
+    expect(created.status).toBe(201);
+  });
+
+  it('rejects a missing or incorrect CSRF header and accepts the correct one', async () => {
+    const auth = await authWithWallet(app, Keypair.random());
+    expect(auth.verifyRes.status).toBe(200);
+    const cookies = (auth.verifyRes.headers['set-cookie'] as string[]).map((c) => c.split(';')[0]);
+    const payload = {
+      name: 'CSRF Header Project',
+      type: 'soroban_contract',
+      description: 'CSRF header validation test.',
+      mainObjective: 'CSRF test',
+      desiredFunctionality: ['Test'],
+      targetNetwork: 'testnet',
+    };
+
+    const missing = await request(app)
+      .post('/api/projects')
+      .set('Cookie', cookies.join('; '))
+      .send(payload);
+    expect(missing.status).toBe(403);
+    expect(missing.body.error).toContain('CSRF');
+
+    const wrong = await request(app)
+      .post('/api/projects')
+      .set('Cookie', cookies.join('; '))
+      .set('X-CSRF-Token', 'not-the-session-csrf-token')
+      .send(payload);
+    expect(wrong.status).toBe(403);
+    expect(wrong.body.error).toContain('CSRF');
+
+    const correct = await request(app)
+      .post('/api/projects')
+      .set('Cookie', cookies.join('; '))
+      .set('X-CSRF-Token', auth.csrfToken)
+      .send(payload);
+    expect(correct.status).toBe(201);
+  });
+
+  it('rejects logout without a valid CSRF token and keeps the session active', async () => {
+    const auth = await authWithWallet(app, Keypair.random());
+    expect(auth.verifyRes.status).toBe(200);
+    const cookies = (auth.verifyRes.headers['set-cookie'] as string[]).map((c) => c.split(';')[0]);
+
+    const noCsrf = await request(app)
+      .post('/api/auth/logout')
+      .set('Cookie', cookies.join('; '));
+    expect(noCsrf.status).toBe(403);
+
+    const stillActive = await request(app)
+      .get('/api/auth/me')
+      .set('Cookie', cookies.join('; '));
+    expect(stillActive.status).toBe(200);
+  });
+
+  it('clears both cookies with matching production attributes on logout', async () => {
+    const previousRender = process.env.RENDER;
+    process.env.RENDER = 'true';
+    try {
+      const auth = await authWithWallet(app, Keypair.random());
+      expect(auth.verifyRes.status).toBe(200);
+      const cookies = (auth.verifyRes.headers['set-cookie'] as string[]).map((c) => c.split(';')[0]);
+
+      const logoutRes = await request(app)
+        .post('/api/auth/logout')
+        .set('Cookie', cookies.join('; '))
+        .set('X-CSRF-Token', auth.csrfToken);
+      expect(logoutRes.status).toBe(200);
+
+      const clearCookies = logoutRes.headers['set-cookie'] as string[];
+      const sessionClear = clearCookies.find((c) => c.startsWith('escrowai_session='));
+      const csrfClear = clearCookies.find((c) => c.startsWith('escrowai_csrf='));
+      for (const cookie of [sessionClear, csrfClear]) {
+        expect(cookie).toBeDefined();
+        expect(cookie).toContain('Max-Age=0');
+        expect(cookie).toContain('Secure');
+        expect(cookie).toContain('SameSite=None');
+        expect(cookie).toContain('Path=/');
+      }
+      expect(sessionClear).toContain('HttpOnly');
+    } finally {
+      if (previousRender === undefined) delete process.env.RENDER;
+      else process.env.RENDER = previousRender;
+    }
   });
 
   // ===== Authentication rate limiting =====

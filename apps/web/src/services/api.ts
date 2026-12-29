@@ -1,8 +1,22 @@
 import type { AuthUser, ProjectRecord, ProjectSpecification, ProjectType, StellarNetwork } from '../types';
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
+// Production builds talk to the Render API directly. VITE_API_BASE_URL still
+// overrides this when set in the Vercel project environment.
+const PRODUCTION_API_BASE_URL = 'https://escrow-ai-nfqn.onrender.com/api';
+const API_BASE =
+  import.meta.env.VITE_API_BASE_URL ||
+  (import.meta.env.PROD ? PRODUCTION_API_BASE_URL : '/api');
 
 let onSessionExpired: (() => void) | null = null;
+
+// The CSRF token lives only in memory. The API domain owns the escrowai_csrf
+// cookie, so cross-site JavaScript on the web origin cannot read it. The token
+// is captured from /auth/verify or restored from /auth/me after a refresh.
+let csrfToken: string | null = null;
+
+export function setCsrfToken(token: string | null | undefined): void {
+  csrfToken = token || null;
+}
 
 export function onAuthExpired(cb: () => void) {
   onSessionExpired = cb;
@@ -11,9 +25,7 @@ export function onAuthExpired(cb: () => void) {
 const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 function getCsrfToken(): string | undefined {
-  if (typeof document === 'undefined') return undefined;
-  const match = document.cookie.match(/(?:^|; )escrowai_csrf=([^;]*)/);
-  return match ? match[1] : undefined;
+  return csrfToken ?? undefined;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -37,9 +49,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   // Include CSRF token for state-changing requests (double-submit cookie pattern).
   if (STATE_CHANGING_METHODS.has(method)) {
-    const csrfToken = getCsrfToken();
-    if (csrfToken) {
-      headers['X-CSRF-Token'] = csrfToken;
+    const token = getCsrfToken();
+    if (token) {
+      headers['X-CSRF-Token'] = token;
     }
   }
 
@@ -71,7 +83,7 @@ export const api = {
       databaseConfigured: boolean;
     }>('/health'),
 
-  getMe: () => request<{ ok: boolean; user: AuthUser }>('/auth/me'),
+  getMe: () => request<{ ok: boolean; user: AuthUser; csrfToken?: string }>('/auth/me'),
 
   getStellarConfig: () =>
     request<{

@@ -20,7 +20,7 @@ The verification engine (`packages/verification`) scans generated files for:
 
 ## Authentication & Session Security
 
-- **Session cookies:** Session tokens are issued in `HttpOnly`, `SameSite=Strict` cookies (`escrowai_session`). Tokens are never stored in `localStorage` or accessible to JavaScript.
+- **Session cookies:** Session tokens are issued in `HttpOnly` cookies (`escrowai_session`). `SameSite=Strict` is used in local development. In production the web app (Vercel) and API (Render) are on different sites, so the cookies are `SameSite=None; Secure`; the browser still requires HTTPS and the CSRF double-submit token. Tokens are never stored in `localStorage` or accessible to JavaScript.
 - **CSRF protection:** All state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) authenticated via session cookie require a matching `X-CSRF-Token` header and `escrowai_csrf` cookie (double-submit pattern). Bearer-authenticated API clients are exempt.
 - **Login rate limiting:** `/auth/login` is rate-limited per client IP. Exceeding the configured threshold returns HTTP 429 with `Retry-After`. Thresholds are configurable via `LOGIN_RATE_LIMIT_MAX_ATTEMPTS`, `LOGIN_RATE_LIMIT_WINDOW_MS`, and `LOGIN_RATE_LIMIT_BLOCK_MS` (defaults: 5 attempts per 15 minutes, 15-minute block).
 - **Demo isolation:** Each demo session receives a unique, unpredictable identity (`demo-<hex>`). Seeded demonstration projects (owned by `demo-developer`) are read-only for all sessions. No session can impersonate the seed owner or another demo user.

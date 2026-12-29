@@ -20,5 +20,8 @@
     "@escrow-ai/ai-engine": "0.1.0",
     "@escrow-ai/project-spec": "0.1.0",
     "@escrow-ai/stellar-core": "0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0"
   }
 }

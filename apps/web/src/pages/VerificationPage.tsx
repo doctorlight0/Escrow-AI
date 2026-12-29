@@ -8,6 +8,7 @@ import { api } from '../services/api';
 import { useToast } from '../context/ToastContext';
 import type { ProjectRecord } from '../types';
 import { fadeUp } from '../animations/variants';
+import { StellarLoader } from '../components/StellarLoader';
 
 export default function VerificationPage() {
   const { projectId } = useParams<{ projectId: string }>();
@@ -43,7 +44,9 @@ export default function VerificationPage() {
     return (
       <AppLayout>
         <div className="max-w-5xl mx-auto px-4 py-10">
-          <div className="h-64 rounded-2xl bg-surface/60 animate-pulse" />
+          <div className="glass-card rounded-2xl p-12">
+            <StellarLoader label="Loading verification report…" />
+          </div>
         </div>
       </AppLayout>
     );

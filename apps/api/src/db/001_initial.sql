@@ -3,11 +3,11 @@
 
 CREATE TABLE IF NOT EXISTS users (
   id UUID PRIMARY KEY,
-  email TEXT UNIQUE NOT NULL,
+  email TEXT,
   name TEXT NOT NULL,
-  password_hash TEXT NOT NULL,
-  auth_mode TEXT NOT NULL DEFAULT 'standard',
-  stellar_public_key TEXT,
+  password_hash TEXT,
+  auth_mode TEXT NOT NULL DEFAULT 'wallet',
+  stellar_public_key TEXT UNIQUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

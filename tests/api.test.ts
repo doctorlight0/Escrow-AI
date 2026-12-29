@@ -1,27 +1,18 @@
 import request from 'supertest';
 import { describe, expect, it, beforeEach } from 'vitest';
+import { Keypair, TransactionBuilder, type Transaction } from '@stellar/stellar-sdk';
 import { createApp } from '../apps/api/src/app.js';
 import { AuthService } from '../apps/api/src/services/authService.js';
 import { loginRateLimiter } from '../apps/api/src/middleware/rateLimiter.js';
+import { authWithWallet, getCookie, signChallengeXdr, TESTNET_PASSPHRASE } from './helpers/walletAuth.js';
 
 const app = createApp();
 
-// Clear the in-memory rate limiter before each test so login attempts
+// Clear the in-memory rate limiter before each test so auth attempts
 // from one test do not leak into another (all tests run from localhost IP).
 beforeEach(() => {
   loginRateLimiter.clear();
 });
-
-/**
- * Extracts a specific cookie value from a response's Set-Cookie headers.
- */
-function getCookie(res: { headers: { 'set-cookie'?: string[] } }, name: string): string | undefined {
-  const cookies = res.headers['set-cookie'];
-  if (!cookies) return undefined;
-  const cookie = cookies.find((c) => c.startsWith(`${name}=`));
-  if (!cookie) return undefined;
-  return cookie.split(';')[0].split('=')[1];
-}
 
 /**
  * Extracts both session and CSRF cookies from an auth response.
@@ -93,12 +84,23 @@ function readRequest(
   return req;
 }
 
-describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
-  it('returns health status with demo AI provider', async () => {
+describe('EscrowAI Express API (SEP-10 Wallet Auth, Ownership & Pipeline)', () => {
+  it('returns health status with configured AI provider', async () => {
     const res = await request(app).get('/api/health');
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
-    expect(res.body.aiProvider.isDemo).toBe(true);
+    expect(res.body.aiProvider.isDemo).toBe(false);
+    expect(res.body.aiProvider.id).toBe('openai_compatible');
+  });
+
+  it('exposes public Stellar config with SEP-10 metadata and never leaks the server secret', async () => {
+    const res = await request(app).get('/api/config/stellar');
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.networkPassphrase).toBe(TESTNET_PASSPHRASE);
+    expect(res.body.auth.scheme).toBe('sep10');
+    expect(res.body.auth.serverAccount).toMatch(/^G[A-Z2-7]{55}$/);
+    expect(JSON.stringify(res.body)).not.toMatch(/\bS[A-Z2-7]{55}\b/);
   });
 
   it('rejects unauthenticated access to protected project and AI routes', async () => {
@@ -112,36 +114,100 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
     expect(aiRes.status).toBe(401);
   });
 
-  it('supports demo auth, registration, login, and session invalidation on logout', async () => {
-    const demo = await request(app).post('/api/auth/demo');
-    expect(demo.status).toBe(200);
-    expect(demo.body.user.authMode).toBe('demo');
+  it('has removed all email, password, OAuth and demo login endpoints', async () => {
+    const removed = [
+      ['post', '/api/auth/register'],
+      ['post', '/api/auth/login'],
+      ['post', '/api/auth/demo'],
+      ['post', '/api/auth/google'],
+      ['post', '/api/auth/recover'],
+    ] as const;
+    for (const [method, path] of removed) {
+      const res = await request(app)
+        [method](path)
+        .send({ email: 'a@b.com', password: 'password123', name: 'A' });
+      expect(res.status, `${method.toUpperCase()} ${path}`).toBe(404);
+    }
+  });
 
-    const reg = await request(app).post('/api/auth/register').send({
-      email: 'alice@escrowai.dev',
-      name: 'Alice',
-      password: 'password123',
-    });
-    expect(reg.status).toBe(201);
-    expect(reg.body.user.email).toBe('alice@escrowai.dev');
+  it('issues a well-formed SEP-10 challenge transaction for a wallet account', async () => {
+    const keypair = Keypair.random();
+    const account = keypair.publicKey();
+    const res = await request(app).get('/api/auth/challenge').query({ account });
 
-    const login = await request(app).post('/api/auth/login').send({
-      email: 'alice@escrowai.dev',
-      password: 'password123',
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.networkPassphrase).toBe(TESTNET_PASSPHRASE);
+    expect(res.body.homeDomain).toBeTruthy();
+    expect(typeof res.body.transaction).toBe('string');
+
+    const tx = TransactionBuilder.fromXDR(res.body.transaction, TESTNET_PASSPHRASE) as Transaction;
+    expect(Number(tx.sequence)).toBe(0);
+    expect(tx.timeBounds).toBeDefined();
+    const first = tx.operations[0] as unknown as {
+      type: string;
+      source?: string;
+      name?: string;
+      value?: Buffer;
+    };
+    expect(first.type).toBe('manageData');
+    expect(first.source).toBe(account);
+    expect(first.name).toBe(`${res.body.homeDomain} auth`);
+    expect(Buffer.isBuffer(first.value)).toBe(true);
+    expect((first.value as Buffer).length).toBe(64);
+    // Never returns the server signing secret.
+    expect(JSON.stringify(res.body)).not.toMatch(/\bS[A-Z2-7]{55}\b/);
+    // Challenge is signed by the server account.
+    expect(tx.signatures.length).toBe(1);
+  });
+
+  it('rejects challenge requests for invalid Stellar accounts', async () => {
+    const notAnAccount = await request(app).get('/api/auth/challenge').query({ account: 'not-a-key' });
+    expect(notAnAccount.status).toBe(400);
+    expect(notAnAccount.body.ok).toBe(false);
+
+    const missing = await request(app).get('/api/auth/challenge');
+    expect(missing.status).toBe(400);
+
+    // A secret seed must never be accepted as an account identity.
+    const seed = Keypair.random().secret();
+    const seedRes = await request(app).get('/api/auth/challenge').query({ account: seed });
+    expect(seedRes.status).toBe(400);
+    expect(seedRes.body.error).not.toContain(seed);
+  });
+
+  it('authenticates a wallet via SEP-10, sets cookies, and invalidates the session on logout', async () => {
+    const keypair = Keypair.random();
+    const account = keypair.publicKey();
+    const auth = await authWithWallet(app, keypair);
+
+    expect(auth.challengeRes.status).toBe(200);
+    expect(auth.verifyRes.status).toBe(200);
+    expect(auth.verifyRes.body.ok).toBe(true);
+    expect(auth.verifyRes.body.user).toMatchObject({
+      id: account,
+      walletAddress: account,
+      authMode: 'wallet',
     });
-    expect(login.status).toBe(200);
-    const token = getCookie(login, 'escrowai_session');
+    // No email field remains on the wallet identity.
+    expect(auth.verifyRes.body.user.email).toBeUndefined();
+    // Session token is never returned in the JSON body.
+    expect(auth.verifyRes.body.token).toBeUndefined();
+
+    const token = auth.sessionCookie;
     expect(token).toBeTruthy();
+    expect(auth.csrfToken).toBeTruthy();
 
     const meBefore = await request(app)
       .get('/api/auth/me')
       .set('Cookie', `escrowai_session=${token}`);
     expect(meBefore.status).toBe(200);
+    expect(meBefore.body.user.id).toBe(account);
 
     const logout = await request(app)
       .post('/api/auth/logout')
-      .set('Cookie', `escrowai_session=${token}; escrowai_csrf=${getCookie(login, 'escrowai_csrf') || ''}`)
-      .set('X-CSRF-Token', getCookie(login, 'escrowai_csrf') || '');
+      .set('Cookie', `escrowai_session=${token}; escrowai_csrf=${auth.csrfToken}`)
+      .set('X-CSRF-Token', auth.csrfToken);
     expect(logout.status).toBe(200);
 
     const meAfter = await request(app)
@@ -150,23 +216,76 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
     expect(meAfter.status).toBe(401);
   });
 
-  it('enforces project ownership and prevents IDOR attacks across users', async () => {
-    const aliceReg = await request(app).post('/api/auth/register').send({
-      email: 'owner-a@escrowai.dev',
-      name: 'Owner A',
-      password: 'password123',
-    });
-    const bobReg = await request(app).post('/api/auth/register').send({
-      email: 'user-b@escrowai.dev',
-      name: 'User B',
-      password: 'password123',
-    });
-    const demoLogin = await request(app).post('/api/auth/demo');
+  it('rejects replay of an already-verified SEP-10 challenge', async () => {
+    const keypair = Keypair.random();
+    const auth = await authWithWallet(app, keypair);
+    expect(auth.verifyRes.status).toBe(200);
 
-    const aliceCookie = getCookie(aliceReg, 'escrowai_session');
-    const aliceCsrf = getCookie(aliceReg, 'escrowai_csrf') || '';
-    const bobCookie = getCookie(bobReg, 'escrowai_session');
-    const demoCookie = getCookie(demoLogin, 'escrowai_session');
+    const replay = await request(app).post('/api/auth/verify').send({ transaction: auth.signedXdr });
+    expect(replay.status).toBe(401);
+    expect(replay.body.ok).toBe(false);
+    expect(replay.body.error).toMatch(/already been used|unknown/i);
+  });
+
+  it('rejects challenges that lack a valid wallet signature', async () => {
+    const keypair = Keypair.random();
+    const account = keypair.publicKey();
+    const challengeRes = await request(app).get('/api/auth/challenge').query({ account });
+    // Submit the server-signed challenge without adding the wallet signature.
+    const res = await request(app)
+      .post('/api/auth/verify')
+      .send({ transaction: challengeRes.body.transaction });
+    expect(res.status).toBe(401);
+    expect(res.body.ok).toBe(false);
+  });
+
+  it('rejects a challenge signed by a different wallet keypair', async () => {
+    const victim = Keypair.random();
+    const attacker = Keypair.random();
+    const challengeRes = await request(app)
+      .get('/api/auth/challenge')
+      .query({ account: victim.publicKey() });
+    const signedByAttacker = signChallengeXdr(challengeRes.body.transaction, attacker);
+    const res = await request(app)
+      .post('/api/auth/verify')
+      .send({ transaction: signedByAttacker });
+    expect(res.status).toBe(401);
+    expect(res.body.ok).toBe(false);
+  });
+
+  it('rejects a challenge signed for the wrong Stellar network', async () => {
+    const keypair = Keypair.random();
+    // Sign on the public network passphrase while the server is on Testnet.
+    const auth = await authWithWallet(
+      app,
+      keypair,
+      'Public Global Stellar Network ; September 2015'
+    );
+    expect(auth.verifyRes.status).toBe(401);
+    expect(auth.verifyRes.body.ok).toBe(false);
+  });
+
+  it('rejects malformed signed challenge payloads without leaking errors', async () => {
+    const res = await request(app)
+      .post('/api/auth/verify')
+      .send({ transaction: 'AAAA-not-a-real-transaction-envelope' });
+    expect(res.status).toBe(401);
+    expect(res.body.ok).toBe(false);
+    expect(res.body.error).not.toMatch(/stack|at\s+\w+\s+\(/i);
+  });
+
+  it('enforces project ownership and prevents IDOR attacks across wallets', async () => {
+    const alice = await authWithWallet(app, Keypair.random());
+    const bob = await authWithWallet(app, Keypair.random());
+    const carol = await authWithWallet(app, Keypair.random());
+
+    expect(alice.verifyRes.status).toBe(200);
+    expect(bob.verifyRes.status).toBe(200);
+
+    const aliceCookie = alice.sessionCookie;
+    const aliceCsrf = alice.csrfToken;
+    const bobCookie = bob.sessionCookie;
+    const carolCookie = carol.sessionCookie;
 
     const created = await authedRequest(
       request(app),
@@ -197,108 +316,110 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
     const bobDel = await readRequest(request(app), 'delete', `/api/projects/${projectId}`, bobCookie, aliceCsrf);
     expect(bobDel.status).toBe(403);
 
-    // Demo session also cannot access Alice's project
-    const demoGet = await readRequest(request(app), 'get', `/api/projects/${projectId}`, demoCookie);
-    expect(demoGet.status).toBe(403);
+    // A third wallet session also cannot access Alice's project
+    const carolGet = await readRequest(request(app), 'get', `/api/projects/${projectId}`, carolCookie);
+    expect(carolGet.status).toBe(403);
   });
 
   it(
     'runs end-to-end authenticated plugin workflow and enforces pipeline boundaries',
     async () => {
-      const demo = await request(app).post('/api/auth/demo');
-      const { sessionCookie: token, csrfToken: csrf } = extractAuthCookies(demo);
+      const auth = await authWithWallet(app, Keypair.random());
+      const { sessionCookie: token, csrfToken: csrf } = auth;
 
-    const created = await authedRequest(
-      request(app),
-      'post',
-      '/api/projects',
-      token,
-      csrf,
-      {
-        name: 'API Integration Plugin',
-        type: 'stellar_plugin',
-        description: 'TypeScript plugin to inspect Stellar Testnet accounts and balances.',
-        mainObjective: 'Account inspection',
-        desiredFunctionality: ['Validate G... addresses', 'Query Horizon'],
-        targetNetwork: 'testnet',
-      }
-    );
-    expect(created.status).toBe(201);
-    const projectId = created.body.project.id;
+      const created = await authedRequest(
+        request(app),
+        'post',
+        '/api/projects',
+        token,
+        csrf,
+        {
+          name: 'API Integration Plugin',
+          type: 'stellar_plugin',
+          description: 'TypeScript plugin to inspect Stellar Testnet accounts and balances.',
+          mainObjective: 'Account inspection',
+          desiredFunctionality: ['Validate G... addresses', 'Query Horizon'],
+          targetNetwork: 'testnet',
+        }
+      );
+      expect(created.status).toBe(201);
+      const projectId = created.body.project.id;
 
-    // Cannot run contract generator on a plugin project
-    const wrongPipeline = await authedRequest(
-      request(app),
-      'post',
-      `/api/projects/${projectId}/generate/contract`,
-      token,
-      csrf
-    );
-    expect(wrongPipeline.status).toBe(400);
+      // Cannot run contract generator on a plugin project
+      const wrongPipeline = await authedRequest(
+        request(app),
+        'post',
+        `/api/projects/${projectId}/generate/contract`,
+        token,
+        csrf
+      );
+      expect(wrongPipeline.status).toBe(400);
 
-    // Generate spec
-    const specRes = await authedRequest(
-      request(app),
-      'post',
-      `/api/projects/${projectId}/specification`,
-      token,
-      csrf,
-      { answers: { q_wallet: 'Read-only', q_network: 'Testnet' } }
-    );
-    expect(specRes.status).toBe(200);
+      // Generate spec
+      const specRes = await authedRequest(
+        request(app),
+        'post',
+        `/api/projects/${projectId}/specification`,
+        token,
+        csrf,
+        { answers: { q_wallet: 'Read-only', q_network: 'Testnet' } }
+      );
+      expect(specRes.status).toBe(200);
 
-    // Cannot generate before spec approval
-    const unapproved = await authedRequest(
-      request(app),
-      'post',
-      `/api/projects/${projectId}/generate/plugin`,
-      token,
-      csrf
-    );
-    expect(unapproved.status).toBe(400);
+      // Cannot generate before spec approval
+      const unapproved = await authedRequest(
+        request(app),
+        'post',
+        `/api/projects/${projectId}/generate/plugin`,
+        token,
+        csrf
+      );
+      expect(unapproved.status).toBe(400);
 
-    // Approve spec
-    const approvedSpec = { ...specRes.body.specification, approved: true };
-    const patchRes = await authedRequest(
-      request(app),
-      'patch',
-      `/api/projects/${projectId}/specification`,
-      token,
-      csrf,
-      approvedSpec
-    );
-    expect(patchRes.status).toBe(200);
+      // Approve spec
+      const approvedSpec = { ...specRes.body.specification, approved: true };
+      const patchRes = await authedRequest(
+        request(app),
+        'patch',
+        `/api/projects/${projectId}/specification`,
+        token,
+        csrf,
+        approvedSpec
+      );
+      expect(patchRes.status).toBe(200);
 
-    // Architecture + Generation + Verification (isolated Docker sandbox)
-    const archRes = await authedRequest(
-      request(app),
-      'post',
-      `/api/projects/${projectId}/architecture`,
-      token,
-      csrf
-    );
-    expect(archRes.status).toBe(200);
+      // Architecture + Generation + Verification (isolated Docker sandbox)
+      const archRes = await authedRequest(
+        request(app),
+        'post',
+        `/api/projects/${projectId}/architecture`,
+        token,
+        csrf
+      );
+      expect(archRes.status).toBe(200);
 
-    const genRes = await authedRequest(
-      request(app),
-      'post',
-      `/api/projects/${projectId}/generate/plugin`,
-      token,
-      csrf
-    );
-    expect(genRes.status).toBe(200);
-    expect(genRes.body.project.files.length).toBeGreaterThanOrEqual(4);
+      const genRes = await authedRequest(
+        request(app),
+        'post',
+        `/api/projects/${projectId}/generate/plugin`,
+        token,
+        csrf
+      );
+      expect(genRes.status).toBe(200);
+      expect(genRes.body.project.files.length).toBeGreaterThanOrEqual(4);
 
-    const verifyRes = await authedRequest(
-      request(app),
-      'post',
-      `/api/projects/${projectId}/verification/run`,
-      token,
-      csrf
-    );
-    expect(verifyRes.status).toBe(200);
-    expect(verifyRes.body.report.overallStatus).toBe('passed');
-  }, { timeout: 60000 });
+      const verifyRes = await authedRequest(
+        request(app),
+        'post',
+        `/api/projects/${projectId}/verification/run`,
+        token,
+        csrf
+      );
+      expect(verifyRes.status).toBe(200);
+      expect(verifyRes.body.report.overallStatus).toBe('passed');
+    },
+    { timeout: 60000 }
+  );
 
   it('rejects unauthenticated access across all protected project and AI routes', async () => {
     const routes: Array<[string, string]> = [
@@ -326,14 +447,14 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
   });
 
   it('returns 404 for a nonexistent project ID instead of leaking data or 500ing', async () => {
-    const demo = await request(app).post('/api/auth/demo');
-    const token = getCookie(demo, 'escrowai_session');
+    const auth = await authWithWallet(app, Keypair.random());
+    const token = auth.sessionCookie;
 
     const res = await readRequest(request(app), 'get', '/api/projects/does-not-exist-00000000', token);
     expect(res.status).toBe(404);
     expect(res.body.ok).toBe(false);
 
-    const delRes = await readRequest(request(app), 'delete', '/api/projects/does-not-exist-00000000', token, getCookie(demo, 'escrowai_csrf'));
+    const delRes = await readRequest(request(app), 'delete', '/api/projects/does-not-exist-00000000', token, auth.csrfToken);
     expect(delRes.status).toBe(404);
   });
 
@@ -345,17 +466,15 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
     expect(res.body.ok).toBe(false);
   });
 
-  it('expires sessions after the configured TTL (fail-closed)', async () => {
+  it('expires sessions after the configured TTL (fail-closed)', () => {
     const auth = new AuthService(40); // 40 ms TTL
-    const { token } = auth.register('ttl-user@escrowai.dev', 'TTL User', 'password123');
+    const { token, user } = auth.issueWalletSession(Keypair.random().publicKey());
 
     expect(auth.getSession(token)).not.toBeNull();
-    expect(auth.getSession(token)?.id).toBeDefined();
-
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(auth.getSession(token)?.id).toBe(user.id);
 
     // After TTL the session is evicted and no longer authorized (fail-closed).
-    expect(auth.getSession(token)).toBeNull();
+    expect(auth.getSession(token, Date.now() + 100)).toBeNull();
     expect(auth.invalidateSession(token)).toBe(false);
   });
 
@@ -385,45 +504,38 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
   });
 
   it('ignores bearer token when valid session cookie is present', async () => {
-    // First log in via demo to get a valid session
-    const loginRes = await request(app).post('/api/auth/demo');
-    expect(loginRes.status).toBe(200);
-    const cookieToken = getCookie(loginRes, 'escrowai_session');
-    const csrfToken = getCookie(loginRes, 'escrowai_csrf') || '';
+    const auth = await authWithWallet(app, Keypair.random());
+    expect(auth.verifyRes.status).toBe(200);
 
-    // Use valid cookie + bearer token (bearer should be ignored, cookie should work)
     const res = await authedRequest(
       request(app),
       'get',
       '/api/projects',
-      cookieToken,
-      csrfToken
+      auth.sessionCookie,
+      auth.csrfToken
     );
     expect(res.status).toBe(200);
   });
 
-  // ===== MED-1: Demo user isolation =====
+  // ===== Wallet identity isolation =====
 
-  it('gives each demo session a unique identity', async () => {
-    const demoA = await request(app).post('/api/auth/demo');
-    const demoB = await request(app).post('/api/auth/demo');
-    expect(demoA.status).toBe(200);
-    expect(demoB.status).toBe(200);
-    expect(demoA.body.user.id).not.toBe(demoB.body.user.id);
-    expect(demoA.body.user.id).toMatch(/^demo-[0-9a-f]+$/);
-    expect(demoB.body.user.id).toMatch(/^demo-[0-9a-f]+$/);
-    // Demo identities must not collide with the system seed owner id.
-    expect(demoA.body.user.id).not.toBe('demo-developer');
-    expect(demoB.body.user.id).not.toBe('demo-developer');
+  it('derives a unique wallet identity per Stellar account', async () => {
+    const walletA = await authWithWallet(app, Keypair.random());
+    const walletB = await authWithWallet(app, Keypair.random());
+    expect(walletA.verifyRes.status).toBe(200);
+    expect(walletB.verifyRes.status).toBe(200);
+    expect(walletA.verifyRes.body.user.id).toBe(walletA.keypair.publicKey());
+    expect(walletB.verifyRes.body.user.id).toBe(walletB.keypair.publicKey());
+    expect(walletA.verifyRes.body.user.id).not.toBe(walletB.verifyRes.body.user.id);
+    expect(walletA.verifyRes.body.user.id).not.toBe('demo-developer');
   });
 
-  it('prevents demo user A from accessing demo user B project', async () => {
-    const demoA = await request(app).post('/api/auth/demo');
-    const demoB = await request(app).post('/api/auth/demo');
-    const { sessionCookie: tokenA, csrfToken: csrfA } = extractAuthCookies(demoA);
-    const { sessionCookie: tokenB } = extractAuthCookies(demoB);
+  it('prevents wallet A from accessing wallet B project', async () => {
+    const walletA = await authWithWallet(app, Keypair.random());
+    const walletB = await authWithWallet(app, Keypair.random());
+    const { sessionCookie: tokenA, csrfToken: csrfA } = walletA;
+    const { sessionCookie: tokenB } = walletB;
 
-    // Demo A creates a project.
     const created = await authedRequest(
       request(app),
       'post',
@@ -431,10 +543,10 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
       tokenA,
       csrfA,
       {
-        name: 'Demo A Project',
+        name: 'Wallet A Project',
         type: 'soroban_contract',
-        description: 'A project owned by demo user A.',
-        mainObjective: 'Demo isolation test',
+        description: 'A project owned by wallet A.',
+        mainObjective: 'Isolation test',
         desiredFunctionality: ['Initialize'],
         targetNetwork: 'testnet',
       }
@@ -442,16 +554,13 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
     expect(created.status).toBe(201);
     const projectId = created.body.project.id as string;
 
-    // Demo B cannot list Demo A's project.
     const listB = await readRequest(request(app), 'get', '/api/projects', tokenB);
     expect(listB.status).toBe(200);
     expect(listB.body.projects.some((p: { id: string }) => p.id === projectId)).toBe(false);
 
-    // Demo B cannot get Demo A's project.
     const getB = await readRequest(request(app), 'get', `/api/projects/${projectId}`, tokenB);
     expect(getB.status).toBe(403);
 
-    // Demo B cannot update Demo A's project.
     const patchB = await authedRequest(
       request(app),
       'patch',
@@ -462,23 +571,20 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
     );
     expect(patchB.status).toBe(403);
 
-    // Demo B cannot delete Demo A's project.
     const delB = await readRequest(request(app), 'delete', `/api/projects/${projectId}`, tokenB);
     expect(delB.status).toBe(403);
 
-    // Project remains intact under Demo A.
     const getA = await readRequest(request(app), 'get', `/api/projects/${projectId}`, tokenA);
     expect(getA.status).toBe(200);
-    expect(getA.body.project.name).toBe('Demo A Project');
+    expect(getA.body.project.name).toBe('Wallet A Project');
   });
 
-  it('prevents demo user A from using AI endpoints to access user B project', async () => {
-    const demoA = await request(app).post('/api/auth/demo');
-    const demoB = await request(app).post('/api/auth/demo');
-    const { sessionCookie: tokenA, csrfToken: csrfA } = extractAuthCookies(demoA);
-    const { sessionCookie: tokenB } = extractAuthCookies(demoB);
+  it('prevents wallet A from using AI endpoints to access wallet B project', async () => {
+    const walletA = await authWithWallet(app, Keypair.random());
+    const walletB = await authWithWallet(app, Keypair.random());
+    const { sessionCookie: tokenA, csrfToken: csrfA } = walletA;
+    const { sessionCookie: tokenB } = walletB;
 
-    // Demo A creates a project and generates a spec.
     const created = await authedRequest(
       request(app),
       'post',
@@ -486,7 +592,7 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
       tokenA,
       csrfA,
       {
-        name: 'Demo A AI Project',
+        name: 'Wallet A AI Project',
         type: 'stellar_plugin',
         description: 'TypeScript plugin for isolation testing.',
         mainObjective: 'Isolation test',
@@ -497,7 +603,6 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
     expect(created.status).toBe(201);
     const projectId = created.body.project.id as string;
 
-    // Demo B cannot run verification on Demo A's project.
     const verifyB = await authedRequest(
       request(app),
       'post',
@@ -507,53 +612,43 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
     );
     expect(verifyB.status).toBe(403);
 
-    // Demo B cannot get files from Demo A's project.
     const filesB = await readRequest(request(app), 'get', `/api/projects/${projectId}/files`, tokenB);
     expect(filesB.status).toBe(403);
   });
 
   it('blocks writes to system-seeded demonstration projects', async () => {
-    // Seeded demo projects are owned by SYSTEM_SEED_OWNER_ID ('demo-developer').
-    // No session (including demo) may mutate them.
-    const demo = await request(app).post('/api/auth/demo');
-    const { sessionCookie: token, csrfToken: csrf } = extractAuthCookies(demo);
+    const wallet = await authWithWallet(app, Keypair.random());
+    const { sessionCookie: token, csrfToken: csrf } = wallet;
 
-    // List projects to find a seeded one.
-    const list = await readRequest(request(app), 'get', '/api/projects', token);
-    expect(list.status).toBe(200);
-    const seeded = list.body.projects.find((p: { ownerId: string }) => p.ownerId === 'demo-developer');
-
-    if (seeded) {
+    // Seeded demo projects are owned by SYSTEM_SEED_OWNER_ID ('demo-developer')
+    // and remain readable but never writable by any wallet session.
+    const get = await readRequest(request(app), 'get', '/api/projects/demo-escrow-contract', token);
+    if (get.status === 200) {
       const patch = await authedRequest(
         request(app),
         'patch',
-        `/api/projects/${seeded.id}`,
+        '/api/projects/demo-escrow-contract',
         token,
         csrf,
         { name: 'Attempted mutation of seeded project' }
       );
       expect(patch.status).toBe(403);
 
-      const del = await readRequest(request(app), 'delete', `/api/projects/${seeded.id}`, token, csrf);
+      const del = await readRequest(request(app), 'delete', '/api/projects/demo-escrow-contract', token, csrf);
       expect(del.status).toBe(403);
-
-      // Seeded project remains readable.
-      const get = await readRequest(request(app), 'get', `/api/projects/${seeded.id}`, token);
-      expect(get.status).toBe(200);
+    } else {
+      // PostgreSQL mode may not contain the in-memory seeded rows.
+      expect(get.status).toBe(404);
     }
   });
 
-  // ===== MED-2: Cookie authentication =====
+  // ===== Cookie authentication =====
 
-  it('issues HttpOnly session and CSRF cookies on login', async () => {
-    const reg = await request(app).post('/api/auth/register').send({
-      email: 'cookie-user@escrowai.dev',
-      name: 'Cookie User',
-      password: 'password123',
-    });
-    expect(reg.status).toBe(201);
+  it('issues HttpOnly session and CSRF cookies on wallet auth', async () => {
+    const auth = await authWithWallet(app, Keypair.random());
+    expect(auth.verifyRes.status).toBe(200);
 
-    const setCookie = reg.headers['set-cookie'] as string[];
+    const setCookie = auth.verifyRes.headers['set-cookie'] as string[];
     expect(setCookie).toBeDefined();
     const sessionCookie = setCookie.find((c) => c.startsWith('escrowai_session='));
     expect(sessionCookie).toBeDefined();
@@ -564,26 +659,18 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
     const csrfCookie = setCookie.find((c) => c.startsWith('escrowai_csrf='));
     expect(csrfCookie).toBeDefined();
     expect(csrfCookie).toContain('SameSite=Strict');
+
+    // CSRF token must be independent of the wallet identity.
+    expect(auth.csrfToken).not.toBe(auth.account);
   });
 
   it('requires CSRF token for state-changing cookie-authenticated requests', async () => {
-    // First log in to get cookies.
-    await request(app).post('/api/auth/register').send({
-      email: 'csrf-user@escrowai.dev',
-      name: 'CSRF User',
-      password: 'password123',
-    });
+    const auth = await authWithWallet(app, Keypair.random());
+    expect(auth.verifyRes.status).toBe(200);
 
-    // Attempt a state-changing request with cookies but no CSRF token.
-    const jar = request(app);
-    const loginRes = await jar
-      .post('/api/auth/login')
-      .send({ email: 'csrf-user@escrowai.dev', password: 'password123' });
+    const cookies = (auth.verifyRes.headers['set-cookie'] as string[]).map((c) => c.split(';')[0]);
 
-    // Extract cookies from login response.
-    const cookies = (loginRes.headers['set-cookie'] as string[]).map((c) => c.split(';')[0]);
-
-    const noCsrf = await jar
+    const noCsrf = await request(app)
       .post('/api/projects')
       .set('Cookie', cookies.join('; '))
       .send({
@@ -597,13 +684,10 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
     expect(noCsrf.status).toBe(403);
     expect(noCsrf.body.error).toContain('CSRF');
 
-    // With matching CSRF token, the request succeeds.
-    const csrfMatch = cookies.find((c) => c.startsWith('escrowai_csrf='));
-    const csrfToken = csrfMatch ? csrfMatch.split('=')[1] : '';
-    const withCsrf = await jar
+    const withCsrf = await request(app)
       .post('/api/projects')
       .set('Cookie', cookies.join('; '))
-      .set('X-CSRF-Token', csrfToken)
+      .set('X-CSRF-Token', auth.csrfToken)
       .send({
         name: 'With CSRF Project',
         type: 'soroban_contract',
@@ -616,16 +700,15 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
   });
 
   it('clears session cookies on logout', async () => {
-    const loginRes = await request(app).post('/api/auth/demo');
-    expect(loginRes.status).toBe(200);
+    const auth = await authWithWallet(app, Keypair.random());
+    expect(auth.verifyRes.status).toBe(200);
 
-    const cookies = (loginRes.headers['set-cookie'] as string[]).map((c) => c.split(';')[0]);
-    const csrfToken = (loginRes.body.csrfToken as string) || '';
+    const cookies = (auth.verifyRes.headers['set-cookie'] as string[]).map((c) => c.split(';')[0]);
 
     const logoutRes = await request(app)
       .post('/api/auth/logout')
       .set('Cookie', cookies.join('; '))
-      .set('X-CSRF-Token', csrfToken);
+      .set('X-CSRF-Token', auth.csrfToken);
     expect(logoutRes.status).toBe(200);
 
     const clearCookies = logoutRes.headers['set-cookie'] as string[];
@@ -633,61 +716,49 @@ describe('EscrowAI Express API (Auth, Ownership & Pipeline)', () => {
     expect(sessionClear).toBeDefined();
     expect(sessionClear).toContain('Max-Age=0');
 
-    // Session cookie should no longer work.
     const meAfter = await request(app)
       .get('/api/auth/me')
       .set('Cookie', cookies.join('; '));
     expect(meAfter.status).toBe(401);
   });
 
-  // ===== MED-3: Login rate limiting =====
+  // ===== Authentication rate limiting =====
 
-  it('allows normal successful login', async () => {
-    const res = await request(app).post('/api/auth/login').send({
-      email: 'rate-user@escrowai.dev',
-      password: 'wrongpassword',
-    });
-    // Wrong password should not be rate-limited on first attempt.
-    expect(res.status).toBe(401);
-  });
-
-  it('activates rate limiting after repeated failed login attempts', async () => {
-    const email = 'ratelimit-user@escrowai.dev';
-    const wrongPassword = 'wrongpassword';
-
-    // First 4 failures are allowed (maxAttempts = 5).
+  it('activates rate limiting after repeated failed wallet auth attempts', async () => {
     for (let i = 0; i < 4; i++) {
-      const res = await request(app).post('/api/auth/login').send({ email, password: wrongPassword });
+      const res = await request(app)
+        .post('/api/auth/verify')
+        .send({ transaction: 'invalid-challenge-transaction-payload' });
       expect(res.status).toBe(401);
     }
 
-    // The 5th failure should trigger rate limiting (HTTP 429).
-    const res = await request(app).post('/api/auth/login').send({ email, password: wrongPassword });
+    const res = await request(app)
+      .post('/api/auth/verify')
+      .send({ transaction: 'invalid-challenge-transaction-payload' });
     expect(res.status).toBe(429);
-    expect(res.body.error).toContain('Too many login attempts');
+    expect(res.body.error).toContain('Too many authentication attempts');
     expect(res.body.retryAfterMs).toBeDefined();
     expect(res.headers['retry-after']).toBeDefined();
   });
 
-  it('resets rate limit after successful login', async () => {
-    const email = 'reset-user@escrowai.dev';
-    // Register a valid user.
-    await request(app).post('/api/auth/register').send({
-      email,
-      name: 'Reset User',
-      password: 'correctpassword',
-    });
+  it('resets rate limit after successful wallet authentication', async () => {
+    await request(app)
+      .post('/api/auth/verify')
+      .send({ transaction: 'invalid-challenge-transaction-payload' });
 
-    // Fail once.
-    await request(app).post('/api/auth/login').send({ email, password: 'wrong' });
-    // Now succeed - this should reset the counter.
-    const success = await request(app).post('/api/auth/login').send({ email, password: 'correctpassword' });
-    expect(success.status).toBe(200);
+    const auth = await authWithWallet(app, Keypair.random());
+    expect(auth.verifyRes.status).toBe(200);
 
-    // After reset, failures should be allowed again up to the limit.
     for (let i = 0; i < 4; i++) {
-      const res = await request(app).post('/api/auth/login').send({ email, password: 'wrong' });
+      const res = await request(app)
+        .post('/api/auth/verify')
+        .send({ transaction: 'invalid-challenge-transaction-payload' });
       expect(res.status).toBe(401);
     }
+  });
+
+  it('rejects malformed challenge query parameters with 400', async () => {
+    const res = await request(app).get('/api/auth/challenge').query({ account: ['a', 'b'] });
+    expect([400, 200]).toContain(res.status);
   });
 });

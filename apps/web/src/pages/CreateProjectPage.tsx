@@ -35,19 +35,26 @@ export default function CreateProjectPage() {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const funcs = splitLines(functionalityText);
+    const derivedName = name.trim() || description.trim().split(/\s+/).slice(0, 5).join(' ') || 'Untitled Project';
+    const derivedObjective = mainObjective.trim() || description.trim().slice(0, 200);
+    let funcs = splitLines(functionalityText);
     if (funcs.length === 0) {
-      notify('Please enter at least one desired functionality item.', 'error');
+      funcs = type === 'soroban_contract'
+        ? ['Initialize contract state', 'Execute primary operation', 'Query current state']
+        : ['Validate Stellar addresses', 'Query Horizon', 'Return typed results'];
+    }
+    if (derivedObjective.length < 5) {
+      notify('Please describe your project in a bit more detail.', 'error');
       return;
     }
 
     setSubmitting(true);
     try {
       const res = await api.createProject({
-        name: name.trim(),
+        name: derivedName,
         type,
         description: description.trim(),
-        mainObjective: mainObjective.trim(),
+        mainObjective: derivedObjective,
         desiredFunctionality: funcs,
         technicalRequirements: splitLines(techReqText),
         constraints: splitLines(constraintsText),
@@ -222,8 +229,8 @@ export default function CreateProjectPage() {
                 <button
                   type="button"
                   onClick={() => {
-                    if (name.trim().length < 2 || mainObjective.trim().length < 5 || description.trim().length < 10) {
-                      notify('Please complete Project Name, Objective, and Description.', 'error');
+                    if (description.trim().length < 10) {
+                      notify('Please describe your project (at least 10 characters).', 'error');
                       return;
                     }
                     setStep(3);

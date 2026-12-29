@@ -138,7 +138,7 @@ export interface ProjectRecord {
 
 export interface AuthUser {
   id: string;
-  email: string;
+  walletAddress: string;
   name: string;
-  authMode: 'standard' | 'demo';
+  authMode: 'wallet';
 }

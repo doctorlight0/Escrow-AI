@@ -1,7 +1,9 @@
 import request from 'supertest';
 import { describe, expect, it, beforeEach } from 'vitest';
+import { Keypair } from '@stellar/stellar-sdk';
 import { createApp } from '../apps/api/src/app.js';
 import { loginRateLimiter } from '../apps/api/src/middleware/rateLimiter.js';
+import { authWithWallet } from './helpers/walletAuth.js';
 
 const app = createApp();
 
@@ -60,8 +62,9 @@ function readRequest(
 
 describe('Contract pipeline end-to-end (Idea -> Spec -> Approve -> Architecture -> Generate -> Verify -> Export)', () => {
   it('runs the full Soroban contract pipeline and produces complete, correct export data', async () => {
-    const demo = await request(app).post('/api/auth/demo');
-    const { sessionCookie: token, csrfToken: csrf } = extractAuthCookies(demo);
+    const auth = await authWithWallet(app, Keypair.random());
+    const { sessionCookie: token, csrfToken: csrf } = auth;
+    expect(auth.verifyRes.status).toBe(200);
 
     // 1. Idea submission
     const created = await authedRequest(request(app), 'post', '/api/projects', token, csrf, {
@@ -83,7 +86,7 @@ describe('Contract pipeline end-to-end (Idea -> Spec -> Approve -> Architecture 
       answers: { q_auth: 'Depositor & Arbiter roles', q_asset: 'No, state tracking only', q_timeout: 'No deadline needed' },
     });
     expect(clarifyRes.status).toBe(200);
-    expect(clarifyRes.body.questions.length).toBeGreaterThan(0);
+    expect(clarifyRes.body.questions.length).toBeLessThanOrEqual(3);
 
     // 3. Specification generation
     const specRes = await authedRequest(request(app), 'post', `/api/projects/${projectId}/specification`, token, csrf, {
@@ -183,11 +186,12 @@ describe('Contract pipeline end-to-end (Idea -> Spec -> Approve -> Architecture 
     expect(project.activities.length).toBeGreaterThan(0);
     // The generation activity recorded the contract generation.
     expect(project.activities.some((a: { message: string }) => a.message.includes('Soroban'))).toBe(true);
-  }, 60000);
+  }, 600000);
 
   it('blocks contract generation without an approved spec', async () => {
-    const demo = await request(app).post('/api/auth/demo');
-    const { sessionCookie: token, csrfToken: csrf } = extractAuthCookies(demo);
+    const auth = await authWithWallet(app, Keypair.random());
+    const { sessionCookie: token, csrfToken: csrf } = auth;
+    expect(auth.verifyRes.status).toBe(200);
 
     const created = await authedRequest(request(app), 'post', '/api/projects', token, csrf, {
       name: 'Blocked Contract',

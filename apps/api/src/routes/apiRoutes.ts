@@ -3,25 +3,25 @@ import {
   clarifyProject,
   createProject,
   deleteProject,
-  demoLogin,
   explainCode,
   generateArchitecture,
   generateContract,
   generatePlugin,
   generateSpecification,
+  getAuthChallenge,
   getFiles,
   getHealth,
   getMe,
   getProject,
+  getStellarConfig,
   getVerification,
   listProjects,
-  login,
   logout,
-  register,
   reviewCode,
   runProjectVerification,
   updateProject,
   updateSpecification,
+  verifyAuthChallenge,
 } from '../controllers/projectController.js';
 import { requireAuth, requireCsrf } from '../middleware/authMiddleware.js';
 import { loginRateLimit } from '../middleware/rateLimiter.js';
@@ -29,11 +29,12 @@ import { loginRateLimit } from '../middleware/rateLimiter.js';
 export const apiRouter = Router();
 
 apiRouter.get('/health', getHealth);
+apiRouter.get('/config/stellar', getStellarConfig);
 
-// Public Auth routes (no CSRF — they establish the session)
-apiRouter.post('/auth/register', register);
-apiRouter.post('/auth/login', loginRateLimit, login);
-apiRouter.post('/auth/demo', demoLogin);
+// Wallet-only authentication (SEP-10). No email, password, OAuth, or demo login.
+// These routes establish the session and therefore do not require CSRF.
+apiRouter.get('/auth/challenge', getAuthChallenge);
+apiRouter.post('/auth/verify', loginRateLimit, verifyAuthChallenge);
 apiRouter.post('/auth/logout', requireAuth, requireCsrf, logout);
 apiRouter.get('/auth/me', requireAuth, getMe);
 

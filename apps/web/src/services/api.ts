@@ -2,6 +2,12 @@ import type { AuthUser, ProjectRecord, ProjectSpecification, ProjectType, Stella
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 
+let onSessionExpired: (() => void) | null = null;
+
+export function onAuthExpired(cb: () => void) {
+  onSessionExpired = cb;
+}
+
 const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 function getCsrfToken(): string | undefined {
@@ -43,6 +49,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers,
   });
   const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+  if (res.status === 401) {
+    // Auth bootstrap and challenge verification failures are expected for
+    // signed-out visitors; only session loss on app routes should redirect.
+    const skipAuthExpired =
+      path === '/auth/me' || path === '/auth/verify' || path.startsWith('/auth/challenge');
+    if (!skipAuthExpired) onSessionExpired?.();
+    throw new Error(data.error || 'Session expired. Please sign in again.');
+  }
   if (!res.ok || data.ok === false) {
     throw new Error(data.error || `Request failed (${res.status})`);
   }
@@ -57,21 +71,36 @@ export const api = {
       databaseConfigured: boolean;
     }>('/health'),
 
-  demoLogin: () =>
-    request<{ ok: boolean; token: string; user: AuthUser }>('/auth/demo', { method: 'POST' }),
-
   getMe: () => request<{ ok: boolean; user: AuthUser }>('/auth/me'),
 
-  login: (email: string, password: string) =>
-    request<{ ok: boolean; token: string; user: AuthUser }>('/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password }),
-    }),
+  getStellarConfig: () =>
+    request<{
+      ok: boolean;
+      network: string;
+      networkPassphrase: string;
+      auth: {
+        scheme: 'sep10';
+        homeDomain: string;
+        webAuthDomain: string;
+        serverAccount: string;
+        challengeTtlSeconds: number;
+      };
+    }>('/config/stellar'),
 
-  register: (email: string, name: string, password: string) =>
-    request<{ ok: boolean; token: string; user: AuthUser }>('/auth/register', {
+  getChallenge: (account: string) =>
+    request<{
+      ok: boolean;
+      transaction: string;
+      networkPassphrase: string;
+      homeDomain: string;
+      webAuthDomain: string;
+      expiresAt: string;
+    }>(`/auth/challenge?account=${encodeURIComponent(account)}`),
+
+  verifyChallenge: (transaction: string) =>
+    request<{ ok: boolean; user: AuthUser; csrfToken: string }>('/auth/verify', {
       method: 'POST',
-      body: JSON.stringify({ email, name, password }),
+      body: JSON.stringify({ transaction }),
     }),
 
   logout: () => request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),

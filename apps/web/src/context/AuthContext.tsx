@@ -1,14 +1,14 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
-import { api } from '../services/api';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { api, onAuthExpired } from '../services/api';
 import type { AuthUser } from '../types';
 
 interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
-  loginDemo: () => Promise<void>;
-  login: (email: string, password: string) => Promise<void>;
-  register: (email: string, name: string, password: string) => Promise<void>;
-  logout: () => void;
+  /** Exchanges a SEP-10 signed challenge for an HttpOnly server session. */
+  verifyWalletChallenge: (signedTransactionXdr: string) => Promise<AuthUser>;
+  logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -16,51 +16,54 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState(true);
+  const navigate = useNavigate();
 
   // Server is the source of truth for authentication. On mount, validate the
   // session cookie with /auth/me rather than trusting any client-side storage.
   useEffect(() => {
     let mounted = true;
-    api.getMe()
+    api
+      .getMe()
       .then((res) => {
         if (mounted) setUser(res.user);
       })
       .catch(() => {
-        // Session invalid, expired, or missing — treat as unauthenticated.
         if (mounted) setUser(null);
       })
       .finally(() => {
         if (mounted) setLoading(false);
       });
-    return () => { mounted = false; };
+    return () => {
+      mounted = false;
+    };
   }, []);
 
-  const loginDemo = async () => {
-    const res = await api.demoLogin();
-    setUser(res.user);
-  };
+  // Redirect to sign-in and clear local state if any API call returns 401
+  // (session expired or revoked).
+  useEffect(() => {
+    onAuthExpired(() => {
+      setUser(null);
+      navigate('/auth', { replace: true });
+    });
+  }, [navigate]);
 
-  const login = async (email: string, password: string) => {
-    const res = await api.login(email, password);
+  const verifyWalletChallenge = useCallback(async (signedTransactionXdr: string) => {
+    const res = await api.verifyChallenge(signedTransactionXdr);
     setUser(res.user);
-  };
+    return res.user;
+  }, []);
 
-  const register = async (email: string, name: string, password: string) => {
-    const res = await api.register(email, name, password);
-    setUser(res.user);
-  };
-
-  const logout = async () => {
+  const logout = useCallback(async () => {
     try {
       await api.logout();
     } catch {
       // Ignore logout errors — clear local state regardless.
     }
     setUser(null);
-  };
+  }, []);
 
   return (
-    <AuthContext.Provider value={{ user, loading, loginDemo, login, register, logout }}>
+    <AuthContext.Provider value={{ user, loading, verifyWalletChallenge, logout }}>
       {children}
     </AuthContext.Provider>
   );

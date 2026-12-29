@@ -14,9 +14,11 @@ import {
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Wallet,
   Workflow,
 } from 'lucide-react';
 import { StellarFallbackVisual } from '../components/StellarFallbackVisual';
+import { TiltCard } from '../components/TiltCard';
 import { cardItem, cardStagger, fadeUp } from '../animations/variants';
 
 const StellarNetwork3D = lazy(() => import('../components/StellarNetwork3D'));
@@ -45,15 +47,15 @@ export default function LandingPage() {
           <div className="flex items-center gap-3">
             <Link
               to="/auth"
-              className="text-sm text-slate-300 hover:text-white px-3 py-1.5 rounded-lg transition-colors"
+              className="text-sm text-slate-300 hover:text-white px-3 py-1.5 rounded-lg transition-colors inline-flex items-center gap-1.5"
             >
-              Sign In
+              <Wallet className="w-3.5 h-3.5" /> Connect Wallet
             </Link>
             <Link
               to="/dashboard"
               className="text-sm font-medium px-4 py-2 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white shadow-lg shadow-indigo-500/25 transition-all"
             >
-              Start Building
+              Launch Workspace
             </Link>
           </div>
         </div>
@@ -66,7 +68,7 @@ export default function LandingPage() {
           <motion.div {...fadeUp} className="lg:col-span-7 space-y-6">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-xs font-medium text-indigo-300">
               <Blocks className="w-3.5 h-3.5 text-cyan-400" />
-              AI-Powered Stellar Developer Platform
+              Stellar-first · SEP-10 wallet identity · AI engineering workspace
             </div>
 
             <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight text-white leading-[1.08]">
@@ -83,10 +85,10 @@ export default function LandingPage() {
 
             <div className="flex flex-wrap items-center gap-4 pt-2">
               <Link
-                to="/projects/new"
-                className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-medium shadow-xl shadow-indigo-500/25 transition-all"
+                to="/auth"
+                className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-gradient-to-r from-blue-600 via-indigo-600 to-violet-600 hover:from-blue-500 hover:via-indigo-500 hover:to-violet-500 text-white font-medium shadow-xl shadow-indigo-500/25 transition-all"
               >
-                Start Building <ArrowRight className="w-4 h-4" />
+                <Wallet className="w-4 h-4" /> Connect Stellar Wallet <ArrowRight className="w-4 h-4" />
               </Link>
               <a
                 href="#features"
@@ -104,18 +106,27 @@ export default function LandingPage() {
                 <ShieldCheck className="w-4 h-4 text-cyan-400" /> Real Toolchain Verification
               </span>
               <span className="flex items-center gap-1.5">
-                <Lock className="w-4 h-4 text-indigo-400" /> Demo Mode Ready (Zero Paid API Required)
+                <Lock className="w-4 h-4 text-indigo-400" /> SEP-10 Verified Wallet Access · No Paid API Key Required
               </span>
             </div>
           </motion.div>
 
-          <div className="lg:col-span-5 h-[320px] sm:h-[380px] glass-card rounded-2xl p-4 relative overflow-hidden">
-            <Suspense fallback={<StellarFallbackVisual />}>
-              <StellarNetwork3D />
+          <div className="lg:col-span-5 h-[360px] sm:h-[440px] lg:h-[480px] scene-frame rounded-3xl p-3 relative">
+            <Suspense fallback={<StellarFallbackVisual variant="hero" />}>
+              <StellarNetwork3D variant="hero" />
             </Suspense>
-            <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between text-[11px] text-slate-400 pointer-events-none">
+            <div className="absolute top-4 left-4 flex flex-col gap-2 pointer-events-none">
+              <span className="inline-flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-cyan-200 bg-obsidian/60 border border-cyan-500/30 backdrop-blur px-2.5 py-1 rounded-full">
+                <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shadow-[0_0_10px_rgba(34,211,238,0.9)]" />
+                SEP-10 Verified Identity
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-indigo-200 bg-obsidian/60 border border-indigo-500/30 backdrop-blur px-2.5 py-1 rounded-full w-fit">
+                Stellar Testnet · Soroban
+              </span>
+            </div>
+            <div className="absolute bottom-4 left-5 right-5 flex items-center justify-between text-[11px] text-slate-400 pointer-events-none">
               <span className="font-mono">SOROBAN · STELLAR SDK</span>
-              <span>Interactive 3D Mesh</span>
+              <span className="text-indigo-300">Interactive 3D Network</span>
             </div>
           </div>
         </div>
@@ -161,12 +172,14 @@ export default function LandingPage() {
             ].map((item) => {
               const Icon = item.icon;
               return (
-                <motion.div key={item.title} variants={cardItem} className="glass-card rounded-2xl p-6">
-                  <div className="w-10 h-10 rounded-xl bg-indigo-500/15 border border-indigo-500/25 flex items-center justify-center mb-4">
-                    <Icon className="w-5 h-5 text-indigo-400" />
-                  </div>
-                  <h3 className="text-lg font-semibold text-white mb-2">{item.title}</h3>
-                  <p className="text-sm text-slate-400 leading-relaxed">{item.desc}</p>
+                <motion.div key={item.title} variants={cardItem}>
+                  <TiltCard className="glass-card rounded-2xl p-6 h-full">
+                    <div className="w-10 h-10 rounded-xl bg-indigo-500/15 border border-indigo-500/25 flex items-center justify-center mb-4">
+                      <Icon className="w-5 h-5 text-indigo-400" />
+                    </div>
+                    <h3 className="text-lg font-semibold text-white mb-2">{item.title}</h3>
+                    <p className="text-sm text-slate-400 leading-relaxed">{item.desc}</p>
+                  </TiltCard>
                 </motion.div>
               );
             })}
@@ -318,21 +331,21 @@ export default function LandingPage() {
             Ready to build your next Soroban contract or Stellar plugin?
           </h2>
           <p className="text-slate-400 max-w-xl mx-auto">
-            Launch the EscrowAI workspace immediately in Demo Mode — no paid AI API key or
-            database setup required.
+            Connect your Stellar wallet, approve a SEP-10 challenge, and launch the EscrowAI
+            workspace — no paid AI API key or database setup required.
           </p>
-          <div className="flex justify-center gap-4">
+          <div className="flex flex-wrap justify-center gap-4">
             <Link
-              to="/projects/new"
-              className="px-6 py-3 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-medium shadow-lg shadow-indigo-500/25"
+              to="/auth"
+              className="px-6 py-3 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-medium shadow-lg shadow-indigo-500/25 inline-flex items-center gap-2"
             >
-              Create First Project
+              <Wallet className="w-4 h-4" /> Connect Wallet
             </Link>
             <Link
               to="/dashboard"
               className="px-6 py-3 rounded-xl border border-white/15 bg-white/5 hover:bg-white/10 text-slate-200 font-medium"
             >
-              View Demo Projects
+              Open Dashboard
             </Link>
           </div>
         </div>

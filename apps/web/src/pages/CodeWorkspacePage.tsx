@@ -8,6 +8,7 @@ import { api } from '../services/api';
 import { useToast } from '../context/ToastContext';
 import type { GeneratedFile, ProjectRecord } from '../types';
 import { fadeUp } from '../animations/variants';
+import { StellarLoader } from '../components/StellarLoader';
 
 export default function CodeWorkspacePage() {
   const { projectId } = useParams<{ projectId: string }>();
@@ -18,6 +19,7 @@ export default function CodeWorkspacePage() {
   const [explanation, setExplanation] = useState<string | null>(null);
   const [reviewSummary, setReviewSummary] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<'explain' | 'review' | null>(null);
   const { notify } = useToast();
 
   useEffect(() => {
@@ -37,14 +39,22 @@ export default function CodeWorkspacePage() {
 
   const handleCopy = async () => {
     if (!selectedFile) return;
-    await navigator.clipboard.writeText(selectedFile.content);
-    setCopied(true);
-    notify(`Copied ${selectedFile.path}`, 'success');
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API is unavailable in this browser context.');
+      }
+      await navigator.clipboard.writeText(selectedFile.content);
+      setCopied(true);
+      notify(`Copied ${selectedFile.path}`, 'success');
+      setTimeout(() => setCopied(false), 1800);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Copy failed', 'error');
+    }
   };
 
   const handleExplain = async () => {
-    if (!project || !selectedFile) return;
+    if (!project || !selectedFile || busy) return;
+    setBusy('explain');
     try {
       const res = await api.explainCode(selectedFile.path, selectedFile.content, project.type);
       setExplanation(
@@ -52,11 +62,14 @@ export default function CodeWorkspacePage() {
       );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Explain failed', 'error');
+    } finally {
+      setBusy(null);
     }
   };
 
   const handleReview = async () => {
-    if (!project || project.files.length === 0) return;
+    if (!project || project.files.length === 0 || busy) return;
+    setBusy('review');
     try {
       const res = await api.reviewCode(
         project.files.map((f) => ({ path: f.path, content: f.content })),
@@ -67,6 +80,8 @@ export default function CodeWorkspacePage() {
       );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Review failed', 'error');
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -74,7 +89,9 @@ export default function CodeWorkspacePage() {
     return (
       <AppLayout>
         <div className="max-w-7xl mx-auto px-4 py-10">
-          <div className="h-96 rounded-2xl bg-surface/60 animate-pulse" />
+          <div className="glass-card rounded-2xl p-12">
+            <StellarLoader label="Loading generated code…" />
+          </div>
         </div>
       </AppLayout>
     );
@@ -111,17 +128,19 @@ export default function CodeWorkspacePage() {
           <div className="flex items-center gap-2">
             <button
               onClick={handleExplain}
-              disabled={!selectedFile}
+              disabled={!selectedFile || Boolean(busy)}
               className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-xs text-slate-200 flex items-center gap-1.5 disabled:opacity-40"
             >
-              <Bot className="w-3.5 h-3.5 text-cyan-400" /> Explain File
+              <Bot className="w-3.5 h-3.5 text-cyan-400" />
+              {busy === 'explain' ? 'Explaining…' : 'Explain File'}
             </button>
             <button
               onClick={handleReview}
-              disabled={project.files.length === 0}
+              disabled={project.files.length === 0 || Boolean(busy)}
               className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-xs text-slate-200 flex items-center gap-1.5 disabled:opacity-40"
             >
-              <ShieldAlert className="w-3.5 h-3.5 text-amber-400" /> AI Code Review
+              <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
+              {busy === 'review' ? 'Reviewing…' : 'AI Code Review'}
             </button>
           </div>
         </div>

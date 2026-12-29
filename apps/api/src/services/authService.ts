@@ -1,25 +1,26 @@
-import { randomUUID, scryptSync, timingSafeEqual, randomBytes } from 'node:crypto';
-
-export interface UserRecord {
-  id: string;
-  email: string;
-  name: string;
-  passwordHash: string;
-  authMode: 'standard' | 'demo';
-  createdAt: string;
-}
+import { randomBytes } from 'node:crypto';
+import { StrKey } from '@stellar/stellar-sdk';
 
 export interface SessionUser {
+  /** Account identity: the verified Stellar public key (G...). */
   id: string;
-  email: string;
+  walletAddress: string;
   name: string;
-  authMode: 'standard' | 'demo';
+  authMode: 'wallet';
+}
+
+export interface IssuedSession {
+  token: string;
+  csrfToken: string;
+  user: SessionUser;
+  expiresAt: string;
 }
 
 /**
  * System-reserved owner identity for pre-seeded demonstration content.
- * No login session can assume this identity; seeded projects are read-only
- * for all authenticated users and writable by no one.
+ * This string is not an authenticatable wallet identity (wallet ids are
+ * validated G... keys), so no session can ever assume it. Seeded projects stay
+ * read-only for all authenticated users.
  */
 export const SYSTEM_SEED_OWNER_ID = 'demo-developer';
 
@@ -38,90 +39,44 @@ interface SessionEntry {
 
 const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-// Prefix for auto-generated demo session user IDs, ensuring demo identities
-// can never collide with or impersonate standard (registered) user IDs.
-const DEMO_USER_ID_PREFIX = 'demo-';
-
-function generateDemoUserId(): string {
-  return `${DEMO_USER_ID_PREFIX}${randomBytes(6).toString('hex')}`;
-}
-
-function hashPassword(password: string): string {
-  const salt = randomBytes(16).toString('hex');
-  const derived = scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
-}
-
-function verifyPassword(password: string, stored: string): boolean {
-  const [salt, hash] = stored.split(':');
-  if (!salt || !hash) return false;
-  const derived = scryptSync(password, salt, 64);
-  const hashBuf = Buffer.from(hash, 'hex');
-  return derived.length === hashBuf.length && timingSafeEqual(derived, hashBuf);
+function shortenAddress(address: string): string {
+  return `${address.slice(0, 6)}…${address.slice(-4)}`;
 }
 
 export class AuthService {
-  private users = new Map<string, UserRecord>();
   private sessions = new Map<string, SessionEntry>();
 
   constructor(private readonly sessionTtlMs = DEFAULT_SESSION_TTL_MS) {}
 
-  register(email: string, name: string, password: string): { token: string; user: SessionUser; expiresAt: string } {
-    const normalized = email.trim().toLowerCase();
-    for (const u of this.users.values()) {
-      if (u.email === normalized) {
-        throw new Error('Email already registered');
-      }
-    }
-    const id = randomUUID();
-    const record: UserRecord = {
-      id,
-      email: normalized,
-      name: name.trim(),
-      passwordHash: hashPassword(password),
-      authMode: 'standard',
-      createdAt: new Date().toISOString(),
-    };
-    this.users.set(id, record);
-    const user: SessionUser = { id, email: record.email, name: record.name, authMode: 'standard' };
-    return this.issueSession(user);
-  }
-
-  login(email: string, password: string): { token: string; user: SessionUser; expiresAt: string } {
-    const normalized = email.trim().toLowerCase();
-    const found = Array.from(this.users.values()).find((u) => u.email === normalized);
-    if (!found || !verifyPassword(password, found.passwordHash)) {
-      throw new Error('Invalid email or password');
-    }
-    const user: SessionUser = { id: found.id, email: found.email, name: found.name, authMode: 'standard' };
-    return this.issueSession(user);
-  }
-
-  createDemoSession(): { token: string; user: SessionUser; expiresAt: string } {
-    if (process.env.DEMO_MODE === 'false') {
-      throw new Error('Demo mode is disabled');
+  /**
+   * Issues a secure server-side session for a wallet address that has already
+   * been proven via SEP-10 signature verification.
+   */
+  issueWalletSession(
+    walletAddress: string,
+    nowMs: number = Date.now()
+  ): IssuedSession {
+    if (!StrKey.isValidEd25519PublicKey(walletAddress)) {
+      throw new Error('Cannot issue a session for an invalid Stellar account');
     }
     const user: SessionUser = {
-      id: generateDemoUserId(),
-      email: 'demo@escrowai.local',
-      name: 'Demo Developer',
-      authMode: 'demo',
+      id: walletAddress,
+      walletAddress,
+      name: shortenAddress(walletAddress),
+      authMode: 'wallet',
     };
-    return this.issueSession(user, 'demo-');
-  }
-
-  private issueSession(user: SessionUser, prefix = '') {
-    const token = `${prefix}${randomUUID()}`;
-    const expiresAtMs = Date.now() + this.sessionTtlMs;
+    const token = randomBytes(32).toString('hex');
+    const csrfToken = randomBytes(24).toString('hex');
+    const expiresAtMs = nowMs + this.sessionTtlMs;
     this.sessions.set(token, { user, expiresAt: expiresAtMs });
-    return { token, user, expiresAt: new Date(expiresAtMs).toISOString() };
+    return { token, csrfToken, user, expiresAt: new Date(expiresAtMs).toISOString() };
   }
 
-  getSession(token?: string): SessionUser | null {
+  getSession(token?: string, nowMs: number = Date.now()): SessionUser | null {
     if (!token) return null;
     const entry = this.sessions.get(token);
     if (!entry) return null;
-    if (Date.now() > entry.expiresAt) {
+    if (nowMs > entry.expiresAt) {
       this.sessions.delete(token);
       return null;
     }
@@ -131,6 +86,11 @@ export class AuthService {
   invalidateSession(token?: string): boolean {
     if (!token) return false;
     return this.sessions.delete(token);
+  }
+
+  /** Testing helper: number of active session tokens. */
+  sessionCount(): number {
+    return this.sessions.size;
   }
 }
 

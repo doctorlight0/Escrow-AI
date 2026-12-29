@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
+import { loadEnv } from '../config/env.js';
 
 interface RateLimitEntry {
   count: number;
@@ -13,11 +14,12 @@ interface RateLimiterOptions {
 }
 
 /**
- * Simple in-memory rate limiter for login attempts.
+ * Simple in-memory rate limiter for wallet authentication attempts
+ * (SEP-10 challenge verification).
  *
- * Tracks attempts by IP address (and normalised email when provided in the
- * body). On exceeding maxAttempts within windowMs, further attempts are
- * blocked for blockMs. A successful login resets the counter.
+ * Tracks attempts by IP address. On exceeding maxAttempts within windowMs,
+ * further attempts are blocked for blockMs. A successful verification resets
+ * the counter.
  *
  * NOTE: This is an in-memory store. In multi-instance production deployments,
  * a shared store (e.g. Redis) should be used instead; otherwise each instance
@@ -104,6 +106,7 @@ function getClientIp(req: Request): string {
 }
 
 function createRateLimiterFromEnv(): LoginRateLimiter {
+  loadEnv();
   const maxAttempts = Number(process.env.LOGIN_RATE_LIMIT_MAX_ATTEMPTS || 5);
   const windowMs = Number(process.env.LOGIN_RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000);
   const blockMs = Number(process.env.LOGIN_RATE_LIMIT_BLOCK_MS || 15 * 60 * 1000);
@@ -120,7 +123,7 @@ export function loginRateLimit(req: Request, res: Response, next: NextFunction) 
     res.set('Retry-After', String(Math.ceil(limited.retryAfterMs / 1000)));
     return res.status(429).json({
       ok: false,
-      error: 'Too many login attempts. Please try again later.',
+      error: 'Too many authentication attempts. Please try again later.',
       retryAfterMs: limited.retryAfterMs,
     });
   }

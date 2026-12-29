@@ -8,6 +8,7 @@ import { api } from '../services/api';
 import { useToast } from '../context/ToastContext';
 import type { ProjectRecord, ProjectSpecification } from '../types';
 import { fadeUp } from '../animations/variants';
+import { StellarLoader } from '../components/StellarLoader';
 
 export default function SpecificationPage() {
   const { projectId } = useParams<{ projectId: string }>();
@@ -31,6 +32,16 @@ export default function SpecificationPage() {
 
   const handleSave = async (approve: boolean) => {
     if (!project || !spec) return;
+    if (approve) {
+      const unresolved = spec.unresolvedQuestions.filter((q) => q.required && !q.resolved);
+      if (unresolved.length > 0) {
+        notify(
+          `Answer ${unresolved.length} required clarification question${unresolved.length === 1 ? '' : 's'} in the workspace before approving.`,
+          'error'
+        );
+        return;
+      }
+    }
     setSaving(true);
     try {
       const payload: ProjectSpecification = {
@@ -53,7 +64,9 @@ export default function SpecificationPage() {
     return (
       <AppLayout>
         <div className="max-w-5xl mx-auto px-4 py-10">
-          <div className="h-64 rounded-2xl bg-surface/60 animate-pulse" />
+          <div className="glass-card rounded-2xl p-12">
+            <StellarLoader label="Loading specification…" />
+          </div>
         </div>
       </AppLayout>
     );
@@ -91,14 +104,14 @@ export default function SpecificationPage() {
               <button
                 onClick={() => handleSave(false)}
                 disabled={saving}
-                className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-xs font-medium text-slate-200 flex items-center gap-1.5"
+                className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-xs font-medium text-slate-200 flex items-center gap-1.5 disabled:opacity-50"
               >
-                <Save className="w-3.5 h-3.5" /> Save Draft
+                <Save className="w-3.5 h-3.5" /> {saving ? 'Saving…' : 'Save Draft'}
               </button>
               <button
                 onClick={() => handleSave(true)}
                 disabled={saving}
-                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white flex items-center gap-1.5"
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white flex items-center gap-1.5 disabled:opacity-50"
               >
                 <CheckCircle2 className="w-3.5 h-3.5" /> Approve Specification
               </button>

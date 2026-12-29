@@ -32,6 +32,15 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
     });
   }
 
+  if (
+    err instanceof Error &&
+    typeof (err as Error & { statusCode?: number }).statusCode === 'number'
+  ) {
+    return res
+      .status((err as Error & { statusCode: number }).statusCode)
+      .json({ ok: false, error: err.message });
+  }
+
   const message = err instanceof Error ? err.message : 'Internal server error';
   return res.status(500).json({
     ok: false,

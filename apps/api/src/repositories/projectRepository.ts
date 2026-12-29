@@ -104,9 +104,11 @@ export class PostgresProjectRepository implements ProjectRepository {
     const sql1 = await fs.readFile(path.join(dbDir, '001_initial.sql'), 'utf8');
     const sql2 = await fs.readFile(path.join(dbDir, '002_project_jsonb.sql'), 'utf8');
     const sql3 = await fs.readFile(path.join(dbDir, '003_consolidate_ownership.sql'), 'utf8');
+    const sql4 = await fs.readFile(path.join(dbDir, '004_wallet_only_auth.sql'), 'utf8');
     await this.pool.query(sql1);
     await this.pool.query(sql2);
     await this.pool.query(sql3);
+    await this.pool.query(sql4);
     this.initialized = true;
   }
 

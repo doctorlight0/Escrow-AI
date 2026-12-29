@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
@@ -21,6 +21,10 @@ import { api } from '../services/api';
 import { useToast } from '../context/ToastContext';
 import type { ClarificationQuestion, ProjectRecord } from '../types';
 import { fadeUp } from '../animations/variants';
+import { StellarLoader } from '../components/StellarLoader';
+import { StellarFallbackVisual } from '../components/StellarFallbackVisual';
+
+const StellarNetwork3D = lazy(() => import('../components/StellarNetwork3D'));
 
 export default function WorkspacePage() {
   const { projectId } = useParams<{ projectId: string }>();
@@ -89,6 +93,16 @@ export default function WorkspacePage() {
 
   const handleApproveSpec = async () => {
     if (!project?.specification) return;
+    const pendingRequired = project.specification.unresolvedQuestions.filter(
+      (q) => q.required && !(answers[q.id] || q.answer)
+    );
+    if (pendingRequired.length > 0) {
+      notify(
+        `Answer ${pendingRequired.length} required clarification question${pendingRequired.length === 1 ? '' : 's'} before approving the specification.`,
+        'error'
+      );
+      return;
+    }
     setBusyAction('approve');
     try {
       const updatedSpec = {
@@ -179,7 +193,7 @@ export default function WorkspacePage() {
     a.href = url;
     a.download = `${project.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-escrowai.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
     notify('Exported project bundle with verification report', 'success');
   };
 
@@ -188,7 +202,9 @@ export default function WorkspacePage() {
       <AppLayout>
         <div className="max-w-7xl mx-auto px-4 py-10 space-y-4">
           <div className="h-12 rounded-xl bg-surface/60 animate-pulse" />
-          <div className="h-96 rounded-2xl bg-surface/60 animate-pulse" />
+          <div className="glass-card rounded-2xl p-12">
+            <StellarLoader label="Loading project workspace…" />
+          </div>
         </div>
       </AppLayout>
     );
@@ -215,6 +231,10 @@ export default function WorkspacePage() {
     { label: '5. Code Generation', done: project.files.length > 0 },
     { label: '6. Verification', done: Boolean(project.verification) },
   ];
+  const completedSteps = workflowSteps.filter((s) => s.done).length;
+  const pipelineProgress = completedSteps / workflowSteps.length;
+  const pendingRequiredQuestions =
+    project.specification?.unresolvedQuestions.filter((q) => q.required && !(answers[q.id] || q.answer)) ?? [];
 
   return (
     <AppLayout>
@@ -272,22 +292,47 @@ export default function WorkspacePage() {
         <div className="grid lg:grid-cols-12 gap-4 items-start">
           {/* LEFT SIDEBAR: Steps + Files */}
           <aside className="lg:col-span-3 space-y-4">
-            <div className="glass-card rounded-2xl p-4 space-y-3">
-              <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Pipeline Stages
+            <div className="glass-card rounded-2xl overflow-hidden">
+              <div className="relative h-40 scene-frame rounded-none border-0 border-b border-white/10">
+                <div className="absolute inset-0">
+                  <Suspense fallback={<StellarFallbackVisual variant="pipeline" progress={pipelineProgress} />}>
+                    <StellarNetwork3D variant="pipeline" progress={pipelineProgress} />
+                  </Suspense>
+                </div>
+                <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between text-[10px] font-mono text-slate-400 pointer-events-none">
+                  <span>PIPELINE ORBIT</span>
+                  <span className="text-cyan-300">{Math.round(pipelineProgress * 100)}%</span>
+                </div>
               </div>
-              <div className="space-y-1.5">
-                {workflowSteps.map((s) => (
+              <div className="p-4 space-y-3">
+                <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Pipeline Stages
+                </div>
+                <div className="h-1.5 rounded-full bg-white/5 overflow-hidden">
                   <div
-                    key={s.label}
-                    className={`flex items-center justify-between px-3 py-2 rounded-xl text-xs ${
-                      s.done ? 'bg-emerald-500/10 text-emerald-200' : 'bg-abyss/60 text-slate-400'
-                    }`}
-                  >
-                    <span>{s.label}</span>
-                    {s.done && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
-                  </div>
-                ))}
+                    className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-indigo-400 to-violet-500 transition-all duration-700"
+                    style={{ width: `${Math.round(pipelineProgress * 100)}%` }}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  {workflowSteps.map((s) => (
+                    <div
+                      key={s.label}
+                      className={`flex items-center justify-between px-3 py-2 rounded-xl text-xs transition-colors ${
+                        s.done
+                          ? 'bg-emerald-500/10 text-emerald-200 border border-emerald-500/20'
+                          : 'bg-abyss/60 text-slate-400 border border-white/5'
+                      }`}
+                    >
+                      <span>{s.label}</span>
+                      {s.done ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <span className="w-2 h-2 rounded-full border border-slate-600" />
+                      )}
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -325,7 +370,8 @@ export default function WorkspacePage() {
                   <Sparkles className="w-3.5 h-3.5 text-cyan-400" /> AI Builder Controls
                 </span>
                 {busyAction && (
-                  <span className="text-xs text-indigo-300 animate-pulse">
+                  <span className="flex items-center gap-2 text-xs text-indigo-300">
+                    <StellarLoader compact label={`Running ${busyAction}`} />
                     Running {busyAction}...
                   </span>
                 )}
@@ -347,7 +393,16 @@ export default function WorkspacePage() {
                 </button>
                 <button
                   onClick={handleApproveSpec}
-                  disabled={Boolean(busyAction) || !project.specification}
+                  disabled={
+                    Boolean(busyAction) ||
+                    !project.specification ||
+                    pendingRequiredQuestions.length > 0
+                  }
+                  title={
+                    pendingRequiredQuestions.length > 0
+                      ? 'Answer all required clarification questions first'
+                      : undefined
+                  }
                   className="px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-xs font-medium text-emerald-200 disabled:opacity-40"
                 >
                   3. Approve Spec
@@ -361,7 +416,11 @@ export default function WorkspacePage() {
                 </button>
                 <button
                   onClick={handleGenerateCode}
-                  disabled={Boolean(busyAction) || !project.specification?.approved}
+                  disabled={
+                    Boolean(busyAction) ||
+                    !project.specification?.approved ||
+                    pendingRequiredQuestions.length > 0
+                  }
                   className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-xs font-medium text-white disabled:opacity-40 flex items-center gap-1.5"
                 >
                   <Play className="w-3.5 h-3.5" /> 5. Generate Code
@@ -374,6 +433,13 @@ export default function WorkspacePage() {
                   <ShieldCheck className="w-3.5 h-3.5" /> 6. Verify
                 </button>
               </div>
+              {pendingRequiredQuestions.length > 0 && (
+                <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                  {pendingRequiredQuestions.length} required clarification question
+                  {pendingRequiredQuestions.length === 1 ? '' : 's'} still need an answer before the
+                  specification can be approved and code generated.
+                </div>
+              )}
             </div>
 
             {/* Clarification Questions */}
@@ -395,6 +461,7 @@ export default function WorkspacePage() {
                               <button
                                 key={opt}
                                 type="button"
+                                disabled={Boolean(busyAction)}
                                 onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: opt }))}
                                 className={`px-2.5 py-1 rounded-lg text-xs border transition-colors ${
                                   selected

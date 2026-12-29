@@ -98,73 +98,146 @@ export type SecurityAnalysis = z.infer<typeof SecurityAnalysisSchema>;
 export const ClarificationOutputSchema = z.object({
   questions: z.array(ClarificationQuestionSchema),
   reasoning: z.string(),
+  assumptions: z.array(z.string()).default([]),
 });
 
 function buildDemoClarification(context: Record<string, unknown>): z.infer<typeof ClarificationOutputSchema> {
   const projectType = (context.type as ProjectType) || 'soroban_contract';
   const description = String(context.description || '').toLowerCase();
+  const objective = String(context.mainObjective || '').toLowerCase();
+  const text = `${description} ${objective}`;
+  const answers = (context.answers as Record<string, string>) || {};
+  const answeredIds = new Set(Object.keys(answers));
+
+  // Infer what the description already covers so we never re-ask it.
+  const mentionsAuth = /auth|role|admin|arbiter|buyer|seller|permission|signer/.test(text);
+  const mentionsAsset = /token|asset|xlm|sac|amount|payment|fund/.test(text);
+  const mentionsDeadline = /timeout|deadline|expiry|expire|ledger|timestamp/.test(text);
+  const mentionsWallet = /wallet|freighter|signer|connect/.test(text);
+  const mentionsNetwork = /testnet|futurenet|network|rpc|horizon/.test(text);
+
+  const assumptions: string[] = [];
+  const questions: ClarificationQuestion[] = [];
 
   if (projectType === 'soroban_contract') {
-    const questions: ClarificationQuestion[] = [
-      {
+    if (!mentionsAuth && !answeredIds.has('q_auth')) {
+      questions.push({
         id: 'q_auth',
         question: 'Which Stellar accounts should require explicit `require_auth()` authorization for state-mutating calls?',
         field: 'permissions',
         required: true,
         options: [
-          'Depositor & Arbiter roles',
+          'Depositor & Arbiter roles (recommended)',
           'Admin-only governance',
           'Multi-party (Buyer, Seller, Arbiter)',
         ],
         resolved: false,
-      },
-      {
+      });
+    } else {
+      assumptions.push('Authorization model inferred from the project description.');
+    }
+
+    if (!mentionsAsset && !answeredIds.has('q_asset')) {
+      questions.push({
         id: 'q_asset',
         question: 'Will this contract handle native XLM / SAC tokens via `soroban_sdk::token::Client`?',
         field: 'dependencies',
         required: true,
-        options: ['Yes, Stellar Asset Contract (SAC)', 'No, state tracking only'],
+        options: ['Yes, Stellar Asset Contract (SAC) (recommended)', 'No, state tracking only'],
         resolved: false,
-      },
-    ];
-    if (!description.includes('timeout') && !description.includes('deadline') && !description.includes('ledger')) {
+      });
+    } else {
+      assumptions.push('Asset handling inferred from the project description.');
+    }
+
+    if (!mentionsDeadline && !answeredIds.has('q_timeout')) {
       questions.push({
         id: 'q_timeout',
         question: 'Should funds or state transitions support a ledger timestamp deadline for refunds or expiry?',
         field: 'constraints',
         required: false,
-        options: ['Yes, ledger timestamp deadline', 'No deadline needed'],
+        options: ['Yes, ledger timestamp deadline (recommended)', 'No deadline needed'],
         resolved: false,
       });
     }
+
+    // Apply any provided answers to mark resolved.
+    for (const q of questions) {
+      const ans = answers[q.id];
+      if (ans) {
+        q.answer = ans;
+        q.resolved = true;
+      }
+    }
+
+    // Remove already-resolved questions.
+    const unresolved = questions.filter((q) => !q.resolved);
+    // Cap at 3.
+    const capped = unresolved.slice(0, 3);
+
+    // Skip clarification entirely when nothing material is missing.
+    if (capped.length === 0) {
+      return {
+        questions: [],
+        reasoning:
+          '[Demo AI] Sufficient requirements inferred from the description; no clarification needed.',
+        assumptions,
+      };
+    }
+
     return {
-      questions,
-      reasoning:
-        '[Demo AI] Analyzed Soroban contract description for authorization boundaries, token interface usage, and ledger-time constraints.',
+      questions: capped,
+      reasoning: `[Demo AI] Analyzed Soroban contract description. Asked ${capped.length} essential question(s); inferred the rest as assumptions.`,
+      assumptions,
     };
   }
 
+  // stellar plugin
+  if (!mentionsWallet && !answeredIds.has('q_wallet')) {
+    questions.push({
+      id: 'q_wallet',
+      question: 'Which signing / wallet transport should the TypeScript plugin target?',
+      field: 'dependencies',
+      required: true,
+      options: ['Freighter browser extension (recommended)', 'Generic Signer interface (BYO signer)', 'Read-only (no signing)'],
+      resolved: false,
+    });
+  } else {
+    assumptions.push('Wallet/signer transport inferred from the project description.');
+  }
+
+  if (!mentionsNetwork && !answeredIds.has('q_network')) {
+    questions.push({
+      id: 'q_network',
+      question: 'Should the plugin default to Stellar Testnet with configurable RPC/Horizon endpoints?',
+      field: 'targetNetwork',
+      required: true,
+      options: ['Testnet default + configurable (recommended)', 'Futurenet default + configurable'],
+      resolved: false,
+    });
+  } else {
+    assumptions.push('Network endpoints inferred from the project description.');
+  }
+
+  for (const q of questions) {
+    const ans = answers[q.id];
+    if (ans) {
+      q.answer = ans;
+      q.resolved = true;
+    }
+  }
+  const unresolved = questions.filter((q) => !q.resolved).slice(0, 3);
+  if (unresolved.length === 0) {
+    return {
+      questions: [],
+      reasoning: '[Demo AI] Sufficient requirements inferred from the description; no clarification needed.',
+      assumptions,
+    };
+  }
   return {
-    questions: [
-      {
-        id: 'q_wallet',
-        question: 'Which signing / wallet transport should the TypeScript plugin target?',
-        field: 'dependencies',
-        required: true,
-        options: ['Freighter browser extension', 'Generic Signer interface (BYO signer)', 'Read-only (no signing)'],
-        resolved: false,
-      },
-      {
-        id: 'q_network',
-        question: 'Should the plugin default to Stellar Testnet with configurable RPC/Horizon endpoints?',
-        field: 'targetNetwork',
-        required: true,
-        options: ['Testnet default + configurable', 'Futurenet default + configurable'],
-        resolved: false,
-      },
-    ],
-    reasoning:
-      '[Demo AI] Analyzed Stellar plugin requirements for wallet/signer abstraction and network endpoint configuration.',
+    questions: unresolved,
+    reasoning: `[Demo AI] Analyzed Stellar plugin requirements. Asked ${unresolved.length} essential question(s); inferred the rest as assumptions.`,
+    assumptions,
   };
 }
 
@@ -486,7 +559,25 @@ export class OpenAICompatibleProvider implements AIProvider {
     const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
 
     try {
-      const endpoint = `${(this.config.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '')}/chat/completions`;
+      const effectiveBaseUrl = this.config.baseUrl || 'https://api.openai.com/v1';
+      const endpoint = `${effectiveBaseUrl.replace(/\/$/, '')}/chat/completions`;
+
+      const payload: Record<string, unknown> = {
+        model: this.config.model,
+        max_tokens: this.config.maxTokens,
+        messages: [
+          { role: 'system', content: `${request.systemPrompt}\nReturn valid JSON only.` },
+          { role: 'user', content: request.userPrompt },
+        ],
+      };
+
+      // Gemini's OpenAI-compatible endpoint does not support response_format;
+      // rely on the system prompt to request valid JSON output instead.
+      // For other OpenAI-compatible providers, include response_format if needed.
+      if (!/(^|[./])gemini/i.test(String(this.config.model))) {
+        payload.response_format = { type: 'json_object' };
+      }
+
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -494,30 +585,32 @@ export class OpenAICompatibleProvider implements AIProvider {
           Authorization: `Bearer ${this.config.apiKey}`,
         },
         signal: controller.signal,
-        body: JSON.stringify({
-          model: this.config.model,
-          max_tokens: this.config.maxTokens,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: `${request.systemPrompt}\nReturn valid JSON only.` },
-            { role: 'user', content: request.userPrompt },
-          ],
-        }),
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
-        throw new Error(`AI provider HTTP ${res.status}`);
+        const errorBody = await res.text();
+        throw new Error(`AI provider HTTP ${res.status}: ${errorBody}`);
       }
 
-      const payload = (await res.json()) as {
+      const payloadRes = (await res.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
       };
-      const text = payload.choices?.[0]?.message?.content;
+      const text = payloadRes.choices?.[0]?.message?.content;
       if (!text) {
         throw new Error('Empty response from AI provider');
       }
 
-      const json = JSON.parse(text);
+      let json: unknown;
+      try {
+        const trimmed = text.trim();
+        const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+        const candidate = fenced ? fenced[1].trim() : trimmed;
+        json = JSON.parse(candidate);
+      } catch {
+        throw new Error('Invalid JSON response from AI provider');
+      }
+
       const parsed = request.schema.parse(json);
 
       return {
@@ -546,40 +639,78 @@ export class AIEngine {
     };
   }
 
-  async clarifyRequirements(input: CreateProjectInput) {
+  async clarifyRequirements(
+    input: CreateProjectInput,
+    answers: Record<string, string> = {},
+    existingQuestions: ClarificationQuestion[] = []
+  ) {
+    const resolvedIds = new Set([
+      ...Object.keys(answers),
+      ...existingQuestions.filter((q) => q.resolved).map((q) => q.id),
+    ]);
     return this.provider.completeStructured({
       workflow: 'clarify',
-      systemPrompt: 'You are a Stellar & Soroban architect. Identify missing critical requirements.',
-      userPrompt: `Project: ${input.name} (${input.type})\nDescription: ${input.description}\nObjective: ${input.mainObjective}`,
+      systemPrompt:
+        'You are a Stellar & Soroban architect. Analyze the project description and identify only essential missing requirements. ' +
+        'Policy: ask at most 3 questions; never repeat or re-ask already answered questions; ' +
+        'infer non-critical details and list them as assumptions; never silently guess security-critical requirements. ' +
+        'Respond with a JSON object with keys: ' +
+        '"questions" (array of objects with keys id:string, question:string, field:string, required:boolean, options:string[], resolved:boolean), ' +
+        '"reasoning" (string), and "assumptions" (string[]).',
+      userPrompt: `Project: ${input.name} (${input.type})\nDescription: ${input.description}\nObjective: ${input.mainObjective}\n` +
+        `Already answered: ${JSON.stringify(answers)}\n` +
+        `Do not re-ask these question ids: ${JSON.stringify([...resolvedIds])}.`,
       schema: ClarificationOutputSchema,
-      context: { ...input },
+      context: { ...input, answers, existingQuestions },
     });
   }
 
   async generateSpecification(input: CreateProjectInput, answers: Record<string, string> = {}) {
-    return this.provider.completeStructured({
+    const result = await this.provider.completeStructured({
       workflow: 'specification',
-      systemPrompt: 'Generate a structured ProjectSpecification JSON.',
-      userPrompt: `Project: ${input.name}\nType: ${input.type}\nDescription: ${input.description}`,
+      systemPrompt:
+        'Generate a structured ProjectSpecification JSON. Respond with a JSON object with keys: ' +
+        'schemaVersion:"1.0.0", projectType:"soroban_contract"|"stellar_plugin", projectName:string, description:string, ' +
+        'pattern:"escrow"|"basic_token"|"access_control"|"simple_payments"|"milestone_payments"|"wallet_integration"|"account_info"|"transaction_prep"|"transaction_history"|"payment_monitoring"|"horizon_api"|"soroban_rpc", ' +
+        'targetNetwork:"testnet"|"futurenet"|"local", objectives:string[], functionalRequirements:string[], nonFunctionalRequirements:string[], ' +
+        'inputs:[{name,type,description}], outputs:[{name,type,description}], permissions:string[], dependencies:string[], ' +
+        'securityRequirements:string[], constraints:string[], assumptions:string[], ' +
+        'unresolvedQuestions:[{id,question,field,required,options,resolved}], approved:false.',
+      userPrompt: `Project: ${input.name}\nType: ${input.type}\nDescription: ${input.description}${Object.keys(answers).length ? `\nAnswers: ${JSON.stringify(answers)}` : ''}`,
       schema: ProjectSpecificationSchema,
       context: { input, answers },
     });
+    // A generated specification always requires explicit human approval.
+    result.data.approved = false;
+    result.data.approvedAt = undefined;
+    return result;
   }
 
   async generateArchitecture(specification: ProjectSpecification) {
-    return this.provider.completeStructured({
+    const result = await this.provider.completeStructured({
       workflow: 'architecture',
-      systemPrompt: 'Design a clean, modular Stellar/Soroban architecture.',
-      userPrompt: `Spec for ${specification.projectName} (${specification.pattern})`,
+      systemPrompt:
+        'Design a clean, modular Stellar/Soroban architecture. The pattern field MUST exactly equal the specification pattern. ' +
+        'Respond with a JSON object with keys: ' +
+        'summary:string, pattern:string, modules:[{name,path,responsibility,exports:string[]}], ' +
+        'storageLayout:[{key,type,scope:"instance"|"persistent"|"temporary",description}], ' +
+        'entryPoints:[{name,params:string[],returns:string,authRequired:boolean,description}], ' +
+        'securityControls:string[], assumptions:string[].',
+      userPrompt: `Spec for ${specification.projectName} (pattern: ${specification.pattern})\n${JSON.stringify(specification)}`,
       schema: ArchitecturePlanSchema,
       context: { specification },
     });
+    // Enforce pattern consistency with the approved specification.
+    result.data.pattern = specification.pattern;
+    return result;
   }
 
   async explainCode(filePath: string, content: string, projectType: ProjectType) {
     return this.provider.completeStructured({
       workflow: 'explain_code',
-      systemPrompt: 'Explain the generated Stellar/Soroban code accurately.',
+      systemPrompt:
+        'Explain the generated Stellar/Soroban code accurately. Respond with a JSON object with keys: ' +
+        'summary:string, keyComponents:[{name,purpose}], stellarNotes:string[].',
       userPrompt: `Explain ${filePath}:\n${content.slice(0, 4000)}`,
       schema: CodeExplanationSchema,
       context: { filePath, content, projectType },
@@ -589,8 +720,10 @@ export class AIEngine {
   async reviewCode(files: Array<{ path: string; content: string }>, projectType: ProjectType) {
     return this.provider.completeStructured({
       workflow: 'review_code',
-      systemPrompt: 'Review the generated code for correctness, idioms, and edge cases.',
-      userPrompt: `Review ${files.length} files for ${projectType}`,
+      systemPrompt:
+        'Review the generated code for correctness, idioms, and edge cases. Respond with a JSON object with keys: ' +
+        'summary:string, strengths:string[], findings:[{severity:"info"|"warning"|"high", title, recommendation}].',
+      userPrompt: `Review ${files.length} files for ${projectType}\n${JSON.stringify(files).slice(0, 4000)}`,
       schema: CodeReviewSchema,
       context: { files, projectType },
     });
@@ -599,8 +732,10 @@ export class AIEngine {
   async analyzeSecurity(files: Array<{ path: string; content: string }>, projectType: ProjectType) {
     return this.provider.completeStructured({
       workflow: 'security_analysis',
-      systemPrompt: 'Identify potential security risks in the generated code.',
-      userPrompt: `Analyze ${files.length} files for ${projectType}`,
+      systemPrompt:
+        'Identify potential security risks in the generated code. Respond with a JSON object with keys: ' +
+        'summary:string, isAudit:false, findings:[{severity:"low"|"medium"|"high", category, description, mitigation}], recommendations:string[].',
+      userPrompt: `Analyze ${files.length} files for ${projectType}\n${JSON.stringify(files).slice(0, 4000)}`,
       schema: SecurityAnalysisSchema,
       context: { files, projectType },
     });

@@ -1,5 +1,12 @@
 import { createApp } from './app.js';
 import { loadEnv } from './config/env.js';
+import { assertSep10Configured } from './services/sep10Service.js';
+import dotenv from 'dotenv';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
+
+const currentDir = dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: resolve(currentDir, '../../../.env') });
 
 const env = loadEnv();
 
@@ -11,10 +18,21 @@ if (env.nodeEnv === 'production' && !env.databaseUrl) {
   process.exit(1);
 }
 
+// Validate SEP-10 signing configuration at startup (fail fast on bad/missing
+// production secret). Never log the secret value.
+try {
+  assertSep10Configured();
+} catch (err) {
+  console.error(
+    `[escrow-ai-api] FATAL: ${err instanceof Error ? err.message : 'SEP-10 configuration error'}`
+  );
+  process.exit(1);
+}
+
 const app = createApp();
 
 app.listen(env.port, () => {
   console.log(
-    `[escrow-ai-api] listening on http://localhost:${env.port} (AI provider: ${env.aiProvider}, DB: ${env.databaseUrl ? 'configured' : 'demo-in-memory'})`
+    `[escrow-ai-api] listening on http://localhost:${env.port} (AI provider: ${env.aiProvider}, DB: ${env.databaseUrl ? 'configured' : 'demo-in-memory'}, Stellar: ${env.stellarNetwork}, Auth: SEP-10 wallet)`
   );
 });

@@ -1,8 +1,10 @@
-import React from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import React, { useEffect } from 'react';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { MotionConfig } from 'framer-motion';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider } from './context/ToastContext';
+import { WalletProvider } from './context/WalletContext';
+import { StellarLoader } from './components/StellarLoader';
 import LandingPage from './pages/LandingPage';
 import AuthPage from './pages/AuthPage';
 import DashboardPage from './pages/DashboardPage';
@@ -16,8 +18,8 @@ function ProtectedRoute({ children }: { children: React.ReactElement }) {
   const { user, loading } = useAuth();
   if (loading) {
     return (
-      <div className="min-h-screen bg-obsidian flex items-center justify-center text-sm text-slate-400">
-        Loading session...
+      <div className="min-h-screen bg-obsidian flex items-center justify-center bg-radial-glow">
+        <StellarLoader label="Validating wallet session…" />
       </div>
     );
   }
@@ -27,12 +29,31 @@ function ProtectedRoute({ children }: { children: React.ReactElement }) {
   return children;
 }
 
+function TitleUpdater() {
+  const location = useLocation();
+  useEffect(() => {
+    const path = location.pathname;
+    let title = 'EscrowAI — Stellar & Soroban Developer Platform';
+    if (path === '/auth') title = 'Connect Wallet — EscrowAI';
+    else if (path === '/dashboard') title = 'Dashboard — EscrowAI';
+    else if (path.startsWith('/projects/new')) title = 'New Project — EscrowAI';
+    else if (path.endsWith('/spec')) title = 'Specification — EscrowAI';
+    else if (path.endsWith('/code')) title = 'Code — EscrowAI';
+    else if (path.endsWith('/verify')) title = 'Verification — EscrowAI';
+    else if (path.startsWith('/projects/')) title = 'Workspace — EscrowAI';
+    document.title = title;
+  }, [location.pathname]);
+  return null;
+}
+
 export function App() {
   return (
     <MotionConfig reducedMotion="user">
-      <AuthProvider>
-        <ToastProvider>
-          <BrowserRouter>
+      <BrowserRouter>
+        <AuthProvider>
+          <WalletProvider>
+            <ToastProvider>
+              <TitleUpdater />
               <Routes>
                 <Route path="/" element={<LandingPage />} />
                 <Route path="/auth" element={<AuthPage />} />
@@ -44,9 +65,10 @@ export function App() {
                 <Route path="/projects/:projectId/verify" element={<ProtectedRoute><VerificationPage /></ProtectedRoute>} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
-            </BrowserRouter>
-          </ToastProvider>
-      </AuthProvider>
+            </ToastProvider>
+          </WalletProvider>
+        </AuthProvider>
+      </BrowserRouter>
     </MotionConfig>
   );
 }

@@ -22,6 +22,7 @@ import {
 import { HttpError } from '../middleware/errorHandler.js';
 import { createProjectRepository } from '../repositories/projectRepository.js';
 import { authService, isSystemSeedOwnerId } from '../services/authService.js';
+import { Sep10Error, sep10Service } from '../services/sep10Service.js';
 
 const env = loadEnv();
 const projectRepo = createProjectRepository(env.databaseUrl);
@@ -29,6 +30,7 @@ const aiEngine = createAIEngine({
   provider: env.aiProvider,
   model: env.aiModel,
   apiKey: env.aiApiKey,
+  baseUrl: env.aiBaseUrl,
   timeoutMs: env.aiTimeoutMs,
   maxTokens: env.aiMaxTokens,
 });
@@ -197,22 +199,48 @@ export async function clarifyProject(req: AuthenticatedRequest, res: Response, n
       });
     }
 
-    const aiRes = await aiEngine.clarifyRequirements({
-      name: project.name,
-      type: project.type,
-      description: project.description,
-      mainObjective: project.mainObjective,
-      desiredFunctionality: project.desiredFunctionality,
-      technicalRequirements: project.technicalRequirements,
-      constraints: project.constraints,
-      targetNetwork: project.targetNetwork,
-      pattern: project.pattern,
-    });
+    // Collect already-answered questions from the spec so we never repeat them.
+    const existingAnswers: Record<string, string> = {};
+    for (const q of project.specification?.unresolvedQuestions || []) {
+      if (q.resolved && q.answer) existingAnswers[q.id] = q.answer;
+    }
+    Object.assign(existingAnswers, body.answers || {});
 
-    const questions = aiRes.data.questions.map((q) => {
-      const ans = body.answers?.[q.id];
+    const existingQuestions = project.specification?.unresolvedQuestions || [];
+
+    const aiRes = await aiEngine.clarifyRequirements(
+      {
+        name: project.name,
+        type: project.type,
+        description: project.description,
+        mainObjective: project.mainObjective,
+        desiredFunctionality: project.desiredFunctionality,
+        technicalRequirements: project.technicalRequirements,
+        constraints: project.constraints,
+        targetNetwork: project.targetNetwork,
+        pattern: project.pattern,
+      },
+      existingAnswers,
+      existingQuestions
+    );
+
+    // Merge, dedupe by id, apply answers, cap at 3, drop resolved.
+    const byId = new Map<string, (typeof aiRes.data.questions)[number]>();
+    for (const q of [...existingQuestions, ...aiRes.data.questions]) {
+      if (!byId.has(q.id)) byId.set(q.id, q);
+    }
+    const merged = [...byId.values()].map((q) => {
+      const ans = existingAnswers[q.id] || body.answers?.[q.id];
       return ans ? { ...q, answer: ans, resolved: true } : q;
     });
+    const answeredIds = new Set(Object.keys(existingAnswers));
+    const questions = merged
+      .filter((q) => !q.resolved && !answeredIds.has(q.id))
+      .slice(0, 3);
+
+    // Keep resolved questions for history/visibility.
+    const resolvedQuestions = merged.filter((q) => q.resolved);
+    const finalQuestions = [...resolvedQuestions, ...questions];
 
     project.conversations.push({
       id: randomUUID(),
@@ -224,7 +252,14 @@ export async function clarifyProject(req: AuthenticatedRequest, res: Response, n
     });
 
     if (project.specification) {
-      project.specification.unresolvedQuestions = questions;
+      project.specification.unresolvedQuestions = finalQuestions;
+      if (aiRes.data.assumptions) {
+        project.specification.assumptions = Array.from(
+          new Set([...(project.specification.assumptions || []), ...aiRes.data.assumptions])
+        );
+      }
+    } else {
+      // Store assumptions? spec not yet generated. Could keep in conversations only.
     }
 
     await projectRepo.update(project.id, user.id, {
@@ -309,11 +344,24 @@ export async function updateSpecification(req: AuthenticatedRequest, res: Respon
     if (spec.approved) {
       spec.approvedAt = spec.approvedAt || new Date().toISOString();
     }
+
+    // Invalidate stale dependent outputs when an approved specification changes.
+    const wasApproved = Boolean(project.specification?.approved);
+    const prevCore = project.specification
+      ? JSON.stringify({ ...project.specification, approved: undefined, approvedAt: undefined })
+      : null;
+    const nextCore = JSON.stringify({ ...spec, approved: undefined, approvedAt: undefined });
+    const specChanged = prevCore !== null && prevCore !== nextCore;
+    const invalidate = wasApproved && (specChanged || !spec.approved);
+
     await projectRepo.update(project.id, user.id, {
       specification: spec,
       pattern: spec.pattern,
       targetNetwork: spec.targetNetwork,
       status: spec.approved ? 'spec_ready' : project.status,
+      ...(invalidate
+        ? { architecture: null, files: [], verification: null, verificationHistory: project.verificationHistory, activeJob: null }
+        : {}),
     });
     await projectRepo.addActivity(project.id, user.id, {
       stage: 'specification',
@@ -577,65 +625,77 @@ export async function reviewCode(req: Request, res: Response, next: NextFunction
       projectType: z.enum(['soroban_contract', 'stellar_plugin']).default('soroban_contract'),
     });
     const body = schema.parse(req.body);
-    const review = await aiEngine.reviewCode(body.files, body.projectType);
-    const security = await aiEngine.analyzeSecurity(body.files, body.projectType);
+    const [review, security] = await Promise.all([
+      aiEngine.reviewCode(body.files, body.projectType),
+      aiEngine.analyzeSecurity(body.files, body.projectType),
+    ]);
     res.json({ ok: true, review: review.data, security: security.data, isDemo: review.isDemo });
   } catch (err) {
     next(err);
   }
 }
 
-export function register(req: Request, res: Response, next: NextFunction) {
+export function getStellarConfig(_req: Request, res: Response) {
+  res.json({
+    ok: true,
+    network: env.stellarNetwork,
+    networkPassphrase: env.stellarNetworkPassphrase,
+    auth: {
+      scheme: 'sep10',
+      homeDomain: env.sep10HomeDomain,
+      webAuthDomain: env.sep10WebAuthDomain,
+      serverAccount: sep10Service.serverAccount,
+      challengeTtlSeconds: env.sep10ChallengeTtlSeconds,
+    },
+  });
+}
+
+export function getAuthChallenge(req: Request, res: Response, next: NextFunction) {
   try {
-    const schema = z.object({
-      email: z.string().email(),
-      name: z.string().min(2).max(80),
-      password: z.string().min(8).max(128),
+    const schema = z.object({ account: z.string().min(1).max(128) });
+    const { account } = schema.parse(req.query);
+    const challenge = sep10Service.createChallenge(account.trim());
+    res.json({
+      ok: true,
+      transaction: challenge.transaction,
+      networkPassphrase: challenge.networkPassphrase,
+      homeDomain: challenge.homeDomain,
+      webAuthDomain: challenge.webAuthDomain,
+      expiresAt: challenge.expiresAt,
     });
-    const body = schema.parse(req.body);
-    const session = authService.register(body.email, body.name, body.password);
-    setSessionCookies(res, session.token, session.user.id, session.expiresAt);
-    res.status(201).json({ ok: true, token: session.token, user: session.user, csrfToken: session.user.id });
   } catch (err) {
-    if (err instanceof Error && err.message === 'Email already registered') {
-      return next(new HttpError(409, err.message));
+    if (err instanceof Sep10Error) {
+      return next(new HttpError(400, err.message));
     }
     next(err);
   }
 }
 
-export function login(req: Request, res: Response, next: NextFunction) {
+export function verifyAuthChallenge(req: Request, res: Response, next: NextFunction) {
+  const limiter = (req as Request & { _loginRateLimiter?: import('../middleware/rateLimiter.js').LoginRateLimiter })._loginRateLimiter;
+  const clientIp = (req as Request & { _clientIp?: string })._clientIp;
   try {
-    const schema = z.object({
-      email: z.string().email(),
-      password: z.string().min(1),
-    });
+    const schema = z.object({ transaction: z.string().min(10).max(200_000) });
     const body = schema.parse(req.body);
 
-    const limiter = (req as Request & { _loginRateLimiter?: import('../middleware/rateLimiter.js').LoginRateLimiter })._loginRateLimiter;
-    const clientIp = (req as Request & { _clientIp?: string })._clientIp;
+    const { account } = sep10Service.verifyChallenge(body.transaction);
+    const session = authService.issueWalletSession(account);
 
-    const session = authService.login(body.email, body.password);
-
-    // Successful login resets the rate-limit counter for this IP.
     if (limiter && clientIp) {
       limiter.reset(clientIp);
     }
 
-    setSessionCookies(res, session.token, session.user.id, session.expiresAt);
-    res.json({ ok: true, token: session.token, user: session.user, csrfToken: session.user.id });
+    setSessionCookies(res, session.token, session.csrfToken, session.expiresAt);
+    res.json({ ok: true, user: session.user, csrfToken: session.csrfToken });
   } catch (err) {
-    if (err instanceof Error && err.message === 'Invalid email or password') {
-      // Record the failed attempt and check if rate-limited.
-      const limiter = (req as Request & { _loginRateLimiter?: import('../middleware/rateLimiter.js').LoginRateLimiter })._loginRateLimiter;
-      const clientIp = (req as Request & { _clientIp?: string })._clientIp;
+    if (err instanceof Sep10Error) {
       if (limiter && clientIp) {
         const limited = limiter.recordFailure(clientIp);
         if (limited) {
           res.set('Retry-After', String(Math.ceil(limited.retryAfterMs / 1000)));
           return res.status(429).json({
             ok: false,
-            error: 'Too many login attempts. Please try again later.',
+            error: 'Too many authentication attempts. Please try again later.',
             retryAfterMs: limited.retryAfterMs,
           });
         }
@@ -643,16 +703,6 @@ export function login(req: Request, res: Response, next: NextFunction) {
       return next(new HttpError(401, err.message));
     }
     next(err);
-  }
-}
-
-export function demoLogin(_req: Request, res: Response, next: NextFunction) {
-  try {
-    const session = authService.createDemoSession();
-    setSessionCookies(res, session.token, session.user.id, session.expiresAt);
-    res.json({ ok: true, token: session.token, user: session.user, csrfToken: session.user.id });
-  } catch (err) {
-    next(new HttpError(403, err instanceof Error ? err.message : 'Demo mode disabled'));
   }
 }
 

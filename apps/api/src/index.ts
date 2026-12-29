@@ -31,8 +31,8 @@ try {
 
 const app = createApp();
 
-app.listen(env.port, () => {
+app.listen(env.port, '0.0.0.0', () => {
   console.log(
-    `[escrow-ai-api] listening on http://localhost:${env.port} (AI provider: ${env.aiProvider}, DB: ${env.databaseUrl ? 'configured' : 'demo-in-memory'}, Stellar: ${env.stellarNetwork}, Auth: SEP-10 wallet)`
+    `[escrow-ai-api] listening on http://0.0.0.0:${env.port} (AI provider: ${env.aiProvider}, DB: ${env.databaseUrl ? 'configured' : 'demo-in-memory'}, Stellar: ${env.stellarNetwork}, Auth: SEP-10 wallet)`
   );
 });

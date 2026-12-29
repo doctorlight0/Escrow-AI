@@ -14,10 +14,11 @@
     "npm": ">=9.0.0"
   },
   "scripts": {
-    "dev": "npm run dev --workspaces --if-present",
-    "dev:api": "npm run dev --workspace=@escrow-ai/api",
-    "dev:web": "npm run dev --workspace=@escrow-ai/web",
-    "build": "npm run build --workspace=@escrow-ai/project-spec && npm run build --workspace=@escrow-ai/stellar-core && npm run build --workspace=@escrow-ai/ai-engine && npm run build --workspace=@escrow-ai/contract-generator && npm run build --workspace=@escrow-ai/plugin-generator && npm run build --workspace=@escrow-ai/verification && npm run build --workspace=@escrow-ai/api && npm run build --workspace=@escrow-ai/web",
+    "dev": "node init && npm run dev --workspaces --if-present",
+    "dev:api": "node init && npm run dev --workspace=@escrow-ai/api",
+    "dev:web": "node init && npm run dev --workspace=@escrow-ai/web",
+    "build": "node init && npm run build:backend && npm run build --workspace=@escrow-ai/web",
+    "build:backend": "node init && npm run build --workspace=@escrow-ai/project-spec && npm run build --workspace=@escrow-ai/stellar-core && npm run build --workspace=@escrow-ai/ai-engine && npm run build --workspace=@escrow-ai/contract-generator && npm run build --workspace=@escrow-ai/plugin-generator && npm run build --workspace=@escrow-ai/verification && npm run build --workspace=@escrow-ai/api",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "lint": "npm run lint --workspaces --if-present",
